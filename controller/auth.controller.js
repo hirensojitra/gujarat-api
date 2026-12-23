@@ -700,6 +700,12 @@ const authController = {
         return image.pipe(res);
       }
 
+      // ?fallback=none: say "no photo" instead of drawing a placeholder, so a
+      // page can show its own (for example the header's initials).
+      if (req.query.fallback === "none") {
+        return res.status(404).json({ error: "No profile photo" });
+      }
+
       // Fallback: Generate placeholder image with "User"
       const canvas = createCanvas(200, 200);
       const ctx = canvas.getContext("2d");
