@@ -35,9 +35,10 @@ if [ -f "\$pidf" ]; then
   pid=\$(cat "\$pidf"); kill "\$pid" 2>/dev/null || true
   while kill -0 "\$pid" 2>/dev/null; do sleep 0.1; done
 fi
+# The app must not inherit the deploy script's lock (fd 9); real systemd never passes it on.
 case "\$svc" in
-  api-svc) (cd "$T/live/api" && exec node index.js) > "$T/svc/api.log" 2>&1 & echo \$! > "\$pidf" ;;
-  web-svc) (cd "$T/live/web" && exec node server/server.mjs) > "$T/svc/web.log" 2>&1 & echo \$! > "\$pidf" ;;
+  api-svc) (cd "$T/live/api" && exec node index.js 9>&-) > "$T/svc/api.log" 2>&1 & echo \$! > "\$pidf" ;;
+  web-svc) (cd "$T/live/web" && exec node server/server.mjs 9>&-) > "$T/svc/web.log" 2>&1 & echo \$! > "\$pidf" ;;
 esac
 EOF
 printf '#!/usr/bin/env bash\necho "(journal stand-in)"\n' > "$T/stubs/journalctl"
