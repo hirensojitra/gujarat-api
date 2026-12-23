@@ -2,6 +2,7 @@
 const bcrypt = require("bcrypt");
 const jwt = require("jsonwebtoken");
 const pool = require("../../database");
+const { signSessionToken, isTokenCurrent } = require("../controllers/session-token");
 
 const JWT_SECRET = process.env.JWT_SECRET;
 const TOKEN_TTL = "7d"; // change in one place
@@ -16,6 +17,7 @@ SELECT
   ui.firstname, ui.middlename, ui.lastname,
   ui.number, ui.number_verified,
   ui.role_id,
+  ui.token_version,
   ue.email, ue.is_verified    AS email_verified,
   uu.username,
   ui.birthday,
@@ -39,6 +41,7 @@ SELECT
   ui.firstname, ui.middlename, ui.lastname,
   ui.number, ui.number_verified,
   ui.role_id,
+  ui.token_version,
   ue.email, ue.is_verified    AS email_verified,
   uu.username,
   ui.birthday,
@@ -82,11 +85,8 @@ function normaliseUser(r) {
   };
 }
 
-function signToken({ user_id, role_id }, rememberMe = false) {
-  const expiresIn = rememberMe ? "7d" : "1d";
-  return jwt.sign({ user_id, role_id, is_email_verified: true }, JWT_SECRET, {
-    expiresIn,
-  });
+function signToken(u, rememberMe = false) {
+  return signSessionToken(u, rememberMe ? "7d" : "1d", u.token_version);
 }
 
 /* ───────────────────────── resolvers ──────────────────────────────────── */
@@ -99,7 +99,7 @@ const resolvers = {
       const match = await bcrypt.compare(pass_key, u.pass_key);
       if (!match) throw new Error("Invalid email or password.");
       return {
-        token: signToken(u, rememberMe),
+        token: await signToken(u, rememberMe),
         user: normaliseUser(u),
       };
     },
@@ -127,8 +127,17 @@ const resolvers = {
       if (!rowCount) return null;
 
       const u = rows[0];
+      // Signed out by "sign out of all devices" or a password change
+      if (!isTokenCurrent(decoded, u.token_version)) return null;
+
+      // Calculate original token validity to preserve rememberMe flag
+      const iat = decoded.iat || 0;
+      const exp = decoded.exp || 0;
+      const diffDays = (exp - iat) / (60 * 60 * 24);
+      const rememberMe = diffDays > 2; // typically 7 days if true, 1 day if false
+
       return {
-        token: signToken(u),
+        token: await signToken(u, rememberMe),
         user: normaliseUser(u),
       };
     },
@@ -140,4 +149,4 @@ const resolvers = {
   },
 };
 
-module.exports = { resolvers };
+module.exports = { resolvers, GET_USER_BY_ID_SQL, normaliseUser };

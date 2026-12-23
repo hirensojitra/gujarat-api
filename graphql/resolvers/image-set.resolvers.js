@@ -1,6 +1,7 @@
 const path = require('path');
 const fs = require('fs');
 const pool = require('../../database/index');
+const { rowById, candidateImageSets } = require('../loaders');
 
 const checkAuth = (user) => {
   if (!user || !user.role ||
@@ -40,13 +41,7 @@ const imageSetResolvers = {
   },
 
   CandidateImageSet: {
-    org_image_set: async (parent) => {
-      const result = await pool.query(
-        'SELECT * FROM organization_image_sets WHERE id = $1',
-        [parent.org_image_set_id]
-      );
-      return result.rows[0] || null;
-    },
+    org_image_set: (parent, _, ctx) => rowById(ctx, pool, 'organization_image_sets', parent.org_image_set_id),
   },
 
   // ─── Queries ────────────────────────────────────────────────────────────────

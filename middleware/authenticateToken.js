@@ -1,4 +1,5 @@
 const jwt = require("jsonwebtoken");
+const { getTokenVersion, isTokenCurrent } = require("../graphql/controllers/session-token");
 
 const authenticateToken = (req, res, next) => {
     const authHeader = req.headers['authorization'];
@@ -17,7 +18,13 @@ const authenticateToken = (req, res, next) => {
         }
 
         req.user = user;  // Make sure the decoded token payload is attached to req.user
-        next();
+        // Session tokens (with user_id) ended by "sign out of all devices" no longer count
+        if (!user.user_id) return next();
+        getTokenVersion(user.user_id)
+            .then((version) => isTokenCurrent(user, version)
+                ? next()
+                : res.status(401).json({ message: "You were signed out. Please sign in again." }))
+            .catch(next);
     });
 };
 

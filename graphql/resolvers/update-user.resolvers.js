@@ -3,6 +3,7 @@ const fs = require("fs");
 const path = require("path");
 const sharp = require("sharp");
 const pool = require("../../database");
+const { verifyRequest } = require("../controllers/session-token");
 
 const JWT_SECRET = process.env.JWT_SECRET;
 const uploadDir = path.join(__dirname, "../../uploads/profile");
@@ -65,17 +66,8 @@ function normaliseUser(r) {
 const resolvers = {
   Mutation: {
     async updateUserProfile(_, { input, image }, { req }) {
-      const auth = req.headers.authorization || "";
-      if (!auth.startsWith("Bearer ")) throw new Error("Not authenticated");
-
-      let payload;
-      try {
-        payload = jwt.verify(auth.slice(7), JWT_SECRET);
-      } catch {
-        throw new Error("Invalid or expired token");
-      }
-
-      const userId = payload.userId || payload.user_id;
+      const payload = await verifyRequest(req);
+      const userId = payload.user_id;
 
       const allowed = new Set([
         "firstname",
@@ -93,9 +85,17 @@ const resolvers = {
       let idx = 1;
       let numberUpdated = false;
 
+      // Optional details a user may clear by sending null or ""
+      const clearable = new Set(["middlename", "birthday", "gender", "marital_status"]);
+
       for (const [key, val] of Object.entries(input)) {
         if (!allowed.has(key)) continue;
-        if (val === undefined || val === null || val === "") continue;
+        if (val === undefined) continue;
+        if (val === null || val === "") {
+          if (!clearable.has(key)) continue;
+          sets.push(`${key} = NULL`);
+          continue;
+        }
 
         const dbVal =
           key === "gender" || key === "marital_status"
@@ -110,7 +110,7 @@ const resolvers = {
       }
 
       if (numberUpdated) {
-        sets.push(`number_verified = ${idx}`);
+        sets.push(`number_verified = $${idx}`);
         vals.push(false);
         idx++;
       }
@@ -206,9 +206,7 @@ const resolvers = {
 
       const { rows, rowCount } = await pool.query(GET_USER_BY_ID_SQL, [userId]);
       if (!rowCount) throw new Error("Failed to fetch updated user");
-      const data = normaliseUser(rows[0])
-      console.log("User updated successfully:", data);
-      return normaliseUser(data);
+      return normaliseUser(rows[0]);
     },
   },
 };

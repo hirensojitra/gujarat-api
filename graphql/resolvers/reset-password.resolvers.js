@@ -3,6 +3,9 @@
 const bcrypt = require("bcrypt");
 const jwt = require("jsonwebtoken");
 const pool = require("../../database");
+const { signSessionToken, verifyRequest } = require("../controllers/session-token");
+const { newCode, codeClaims, checkCode } = require("../controllers/one-time-code");
+const { passwordProblem } = require("./account.resolvers");
 const nodemailer = require("nodemailer");
 const TOKEN_TTL = "7d"; // change in one place
 const GET_USER_BY_ID_SQL = `
@@ -68,9 +71,7 @@ function normaliseUser(r) {
 }
 
 function signToken({ user_id, role_id }) {
-  return jwt.sign({ user_id, role_id, is_email_verified: true }, JWT_SECRET, {
-    expiresIn: "1d",
-  });
+  return signSessionToken({ user_id, role_id }, "1d");
 }
 
 const JWT_SECRET = process.env.JWT_SECRET;
@@ -86,8 +87,9 @@ const transporter = nodemailer.createTransport({
 
 /** Helper: generate & send OTP, return { token, expiresAt } */
 async function sendResetOtp(email, userId) {
-  const otp = Math.floor(100000 + Math.random() * 900000).toString();
-  const token = jwt.sign({ userId, email, otp_code: otp }, JWT_SECRET, {
+  const otp = newCode();
+  // The token holds only a keyed hash of the code; the code itself goes by email.
+  const token = jwt.sign({ userId, email, ...codeClaims("reset-password", userId, otp) }, JWT_SECRET, {
     expiresIn: "15m",
   });
   const expiresAt = new Date(Date.now() + 15 * 60 * 1000).toISOString();
@@ -138,16 +140,17 @@ const resolvers = {
         throw new Error("Invalid or expired reset OTP token.");
       }
 
-      const { userId, email, otp_code: correctOtp } = payload;
-      if (String(otp_code) !== String(correctOtp)) {
-        throw new Error("Incorrect OTP code.");
-      }
+      const { userId } = payload;
+      // Check the new password first, so a rejected password doesn't use up the code.
+      const problem = passwordProblem(new_pass_key);
+      if (problem) throw new Error(problem);
+      checkCode(payload, "reset-password", userId, otp_code);
 
-      // 2) hash & update the new password
+      // 2) hash & update the new password; signs out every device
       const newHash = await bcrypt.hash(new_pass_key, 10);
       await pool.query(
         `UPDATE users_info
-            SET pass_key = $1
+            SET pass_key = $1, token_version = token_version + 1
           WHERE id = $2`,
         [newHash, userId]
       );
@@ -158,7 +161,7 @@ const resolvers = {
         throw new Error("User not found after password reset.");
       }
       const userRow = rows[0];
-      const authToken = signToken(userRow);
+      const authToken = await signToken(userRow);
       const userObj = normaliseUser(userRow);
 
       return {
@@ -168,16 +171,7 @@ const resolvers = {
     },
     async resetPassword(_, { input: { oldPassword, newPassword } }, { req }) {
       // 1) Authenticate the request
-      const auth = req.headers.authorization || "";
-      if (!auth.startsWith("Bearer ")) {
-        throw new Error("Not authenticated");
-      }
-      let payload;
-      try {
-        payload = jwt.verify(auth.slice(7), process.env.JWT_SECRET);
-      } catch {
-        throw new Error("Invalid or expired token");
-      }
+      const payload = await verifyRequest(req);
       const userId = payload.user_id;
 
       // 2) Fetch existing hash
@@ -203,11 +197,7 @@ const resolvers = {
         [userId]
       );
       const userObj = normalizeUser(updatedRows[0]);
-      const token = jwt.sign(
-        { user_id: userId, is_email_verified: payload.is_email_verified },
-        process.env.JWT_SECRET,
-        { expiresIn: "1d" }
-      );
+      const token = await signSessionToken({ user_id: userId }, "1d");
 
       return {
         success: true,

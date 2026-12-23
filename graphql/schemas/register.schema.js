@@ -27,7 +27,7 @@ const typeDefs = gql`
     register(input: RegisterInput!): RegisterPayload
     verifyEmailOtp(token: String!, otp_code: String!): AuthPayload!
     resendEmailOtp(email: String!): ResendOtpPayload!
-    googleAuth(idToken: String!): GoogleAuthPayload!
+    googleAuth(idToken: String!, rememberMe: Boolean): GoogleAuthPayload!
     setPassword(userId: ID!, newPassword: String!): AuthPayload!
   }
   type ResendOtpPayload {

@@ -4,6 +4,8 @@ const typeDefs = gql`
   type Organization {
     id: ID!
     name: String!
+    system_name: String
+    display_name: String
     type: String!
     district_id: ID
     taluka_id: ID
@@ -17,10 +19,13 @@ const typeDefs = gql`
     city: City
     candidates: [Candidate]
     image_sets: [OrganizationImageSet]
+    delimitation_sets: [DelimitationSet]
+    elections: [Election]
   }
 
   input OrganizationInput {
     name: String!
+    display_name: String
     type: String!
     district_id: ID
     taluka_id: ID
@@ -31,6 +36,7 @@ const typeDefs = gql`
   input UpdateOrganizationInput {
     id: ID!
     name: String
+    display_name: String
     type: String
     district_id: ID
     taluka_id: ID

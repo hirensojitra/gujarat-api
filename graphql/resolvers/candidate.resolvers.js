@@ -8,44 +8,19 @@ const checkAuth = (user) => {
   }
 };
 
+const { rowById, candidateImageSets } = require('../loaders');
+
 const candidateResolvers = {
   Candidate: {
-    political_party: async (parent, _, { pool }) => {
-      if (!parent.party_id) return null;
-      try {
-        const query = 'SELECT * FROM political_parties WHERE id = $1';
-        const result = await pool.query(query, [parent.party_id]);
-        return result.rows[0];
-      } catch (err) {
-        throw new Error(`Failed to fetch political party for candidate: ${err.message}`);
-      }
-    },
-    organization: async (parent, _, { pool }) => {
-      if (!parent.organization_id) return null;
-      try {
-        const query = 'SELECT * FROM organizations WHERE id = $1';
-        const result = await pool.query(query, [parent.organization_id]);
-        return result.rows[0];
-      } catch (err) {
-        throw new Error(`Failed to fetch organization for candidate: ${err.message}`);
-      }
-    },
-    image_sets: async (parent, _, { pool }) => {
-      try {
-        const result = await pool.query(`
-          SELECT cis.* FROM candidate_image_sets cis
-          JOIN organization_image_sets ois ON ois.id = cis.org_image_set_id
-          WHERE cis.candidate_id = $1 AND ois.is_deleted = false
-          ORDER BY ois.set_index
-        `, [parent.id]);
-        return result.rows;
-      } catch (err) {
-        throw new Error(`Failed to fetch image sets for candidate: ${err.message}`);
-      }
-    }
+    // Batched per request (see graphql/loaders.js): one query per table, not per candidate.
+    political_party: (parent, _, ctx) => rowById(ctx, ctx.pool, 'political_parties', parent.party_id),
+    organization: (parent, _, ctx) => rowById(ctx, ctx.pool, 'organizations', parent.organization_id),
+    election: (parent, _, ctx) => rowById(ctx, ctx.pool, 'elections', parent.election_id),
+    electoral_zone: (parent, _, ctx) => rowById(ctx, ctx.pool, 'electoral_zones', parent.electoral_zone_id),
+    image_sets: (parent, _, ctx) => candidateImageSets(ctx, ctx.pool, parent.id),
   },
   Query: {
-    getCandidates: async (_, { organization_id, is_active }, { pool }) => {
+    getCandidates: async (_, { organization_id, is_active, election_id }, { pool }) => {
       try {
         const conditions = [];
         const values = [];
@@ -57,12 +32,27 @@ const candidateResolvers = {
           values.push(is_active);
           conditions.push(`is_active = $${values.length}`);
         }
+        if (election_id) {
+          values.push(election_id);
+          conditions.push(`election_id = $${values.length}`);
+        }
         const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
         const query = `SELECT * FROM candidates ${where} ORDER BY full_name ASC`;
         const result = await pool.query(query, values);
         return result.rows;
       } catch (err) {
         throw new Error(`Failed to fetch candidates: ${err.message}`);
+      }
+    },
+    getLegacyCandidates: async (_, __, { pool, user }) => {
+      checkAuth(user);
+      try {
+        const result = await pool.query(
+          `SELECT * FROM candidates WHERE seat_name IS NOT NULL AND seat_name != '' AND electoral_zone_id IS NULL ORDER BY full_name`
+        );
+        return result.rows;
+      } catch (err) {
+        throw new Error(`Failed to fetch legacy candidates: ${err.message}`);
       }
     },
     getCandidate: async (_, { id }, { pool }) => {
@@ -83,20 +73,23 @@ const candidateResolvers = {
         await client.query('BEGIN');
         const {
           full_name, electoral_roll_name, mobile_number, party_id, 
-          seat_name, organization_id, is_active, evm_index
+          seat_name, organization_id, election_id, electoral_zone_id, seat_index,
+          is_active, evm_index
         } = args;
 
         const query = `
           INSERT INTO candidates (
             full_name, electoral_roll_name, mobile_number, party_id, 
-            seat_name, organization_id, is_active, evm_index
+            seat_name, organization_id, election_id, electoral_zone_id, seat_index,
+            is_active, evm_index
           )
-          VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
           RETURNING *
         `;
         const values = [
           full_name, electoral_roll_name, mobile_number, party_id, 
-          seat_name, organization_id, is_active !== undefined ? is_active : true, evm_index
+          seat_name, organization_id, election_id || null, electoral_zone_id || null, seat_index || null,
+          is_active !== undefined ? is_active : true, evm_index
         ];
         const result = await client.query(query, values);
         const newCandidate = result.rows[0];
@@ -130,7 +123,8 @@ const candidateResolvers = {
 
         const updatableFields = [
           'full_name', 'electoral_roll_name', 'mobile_number', 'party_id', 
-          'seat_name', 'organization_id', 'is_active', 'evm_index'
+          'seat_name', 'organization_id', 'election_id', 'electoral_zone_id', 'seat_index',
+          'is_active', 'evm_index'
         ];
 
         for (const field of updatableFields) {
@@ -166,6 +160,28 @@ const candidateResolvers = {
         return result.rowCount > 0;
       } catch (err) {
         throw new Error(`Failed to delete candidate: ${err.message}`);
+      }
+    },
+    migrateCandidateToZone: async (_, { candidate_id, election_id, electoral_zone_id, seat_index }, { pool, user }) => {
+      checkAuth(user);
+      try {
+        // Verify org isolation: candidate org must match zone org
+        const candidate = await pool.query('SELECT * FROM candidates WHERE id = $1', [candidate_id]);
+        if (candidate.rows.length === 0) throw new Error('Candidate not found');
+        const zone = await pool.query('SELECT * FROM electoral_zones WHERE id = $1', [electoral_zone_id]);
+        if (zone.rows.length === 0) throw new Error('Electoral zone not found');
+        if (String(candidate.rows[0].organization_id) !== String(zone.rows[0].organization_id)) {
+          throw new Error('Candidate organization does not match zone organization');
+        }
+
+        const result = await pool.query(
+          `UPDATE candidates SET election_id = $1, electoral_zone_id = $2, seat_index = $3, updated_at = NOW()
+           WHERE id = $4 RETURNING *`,
+          [election_id, electoral_zone_id, seat_index || null, candidate_id]
+        );
+        return result.rows[0];
+      } catch (err) {
+        throw new Error(`Migration failed: ${err.message}`);
       }
     },
     uploadCandidateImage: async (_, { candidate_id, angle, image }, { pool, user }) => {

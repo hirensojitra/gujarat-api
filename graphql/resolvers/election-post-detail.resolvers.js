@@ -5,6 +5,7 @@ const jwt = require("jsonwebtoken");
 const fs = require("fs");
 const path = require("path");
 const pool = require("../../database");
+const { verifyRequest } = require("../controllers/session-token");
 
 const JWT_SECRET = process.env.JWT_SECRET;
 
@@ -30,16 +31,7 @@ const JSONScalar = new GraphQLScalarType({
 
 /** Helper: ensure the request is from an ADMIN user */
 async function ensureAdmin(req) {
-  const auth = req.headers.authorization || "";
-  if (!auth.startsWith("Bearer ")) {
-    throw new Error("Not authenticated");
-  }
-  let payload;
-  try {
-    payload = jwt.verify(auth.slice(7), JWT_SECRET);
-  } catch (err) {
-    throw new Error("Invalid or expired token");
-  }
+  const payload = await verifyRequest(req);
   const { rows } = await pool.query(
     `SELECT r.code
        FROM users_info ui
@@ -47,8 +39,8 @@ async function ensureAdmin(req) {
       WHERE ui.id = $1`,
     [payload.user_id]
   );
-  if (!rows.length || (rows[0].code !== "ADMIN" && rows[0].code !== "OWNER")) {
-    throw new Error("Not authorized: ADMIN role required");
+  if (!rows.length || (rows[0].code !== "ADMINISTRATOR" && rows[0].code !== "OWNER")) {
+    throw new Error("Not authorized: Administrator or Owner role required");
   }
 }
 
@@ -240,18 +232,15 @@ const resolvers = {
     },
 
     async updateElectionDownloadCounter(_, { id }) {
-      const now = new Date().toISOString();
+      // One statement, so two downloads at the same moment both count.
       const { rows } = await pool.query(
-        `SELECT download_counter FROM election_post_details WHERE id = $1`,
-        [id]
+        `UPDATE election_post_details
+            SET download_counter = COALESCE(download_counter, 0) + 1, updated_at = $1
+          WHERE id = $2
+        RETURNING download_counter`,
+        [new Date().toISOString(), id]
       );
-      const curr = rows[0]?.download_counter ?? 0;
-      const next = curr + 1;
-      await pool.query(
-        `UPDATE election_post_details SET download_counter = $1, updated_at = $2 WHERE id = $3`,
-        [next, now, id]
-      );
-      return next;
+      return rows[0]?.download_counter ?? 0;
     },
 
     async getTemplateAssignments(_, { templateId }) {
@@ -278,7 +267,7 @@ const resolvers = {
         info_show,
         backgroundurl,
         data,
-        download_counter,
+        // download_counter is only ever changed by updateElectionDownloadCounter.
         published,
         track,
         subcategory_id,
@@ -328,7 +317,7 @@ const resolvers = {
           info_show,
           backgroundurl,
           normalizedData ? JSON.stringify(normalizedData) : null,
-          download_counter || 0,
+          0,
           now,
           now,
           published,
@@ -349,7 +338,6 @@ const resolvers = {
           info_show,
           backgroundurl,
           data: normalizedData,
-          download_counter,
           published,
           track,
           subcategory_id: normalizedSubcategoryId,

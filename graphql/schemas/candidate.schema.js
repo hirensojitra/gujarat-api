@@ -11,6 +11,11 @@ const typeDefs = gql`
     seat_name: String
     organization_id: ID
     organization: Organization
+    election_id: ID
+    election: Election
+    electoral_zone_id: ID
+    electoral_zone: ElectoralZone
+    seat_index: Int
     img_front: String
     img_left: String
     img_right: String
@@ -22,8 +27,9 @@ const typeDefs = gql`
   }
 
   extend type Query {
-    getCandidates(organization_id: ID, is_active: Boolean): [Candidate]
+    getCandidates(organization_id: ID, is_active: Boolean, election_id: ID): [Candidate]
     getCandidate(id: ID!): Candidate
+    getLegacyCandidates: [Candidate]
   }
 
   extend type Mutation {
@@ -34,6 +40,9 @@ const typeDefs = gql`
       party_id: ID
       seat_name: String
       organization_id: ID
+      election_id: ID
+      electoral_zone_id: ID
+      seat_index: Int
       is_active: Boolean
       evm_index: Int
     ): Candidate
@@ -46,6 +55,9 @@ const typeDefs = gql`
       party_id: ID
       seat_name: String
       organization_id: ID
+      election_id: ID
+      electoral_zone_id: ID
+      seat_index: Int
       is_active: Boolean
       evm_index: Int
     ): Candidate
@@ -57,7 +69,15 @@ const typeDefs = gql`
     ): Candidate
 
     deleteCandidate(id: ID!): Boolean
+
+    migrateCandidateToZone(
+      candidate_id: ID!
+      election_id: ID!
+      electoral_zone_id: ID!
+      seat_index: Int
+    ): Candidate
   }
 `;
 
 module.exports = { typeDefs };
+

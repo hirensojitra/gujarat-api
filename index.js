@@ -44,7 +44,7 @@ app.use("/graphql", graphqlUploadMiddleware);
 
 const getUserWithRoleById = async (userId) => {
   const sql = `
-    SELECT ui.id as userid, r.code as role
+    SELECT ui.id as userid, r.code as role, ui.token_version
     FROM users_info ui
     JOIN roles r ON ui.role_id = r.id
     WHERE ui.id = $1
@@ -175,6 +175,17 @@ const { typeDefs: electionPostDetailTypeDefs } = require("./graphql/schemas/elec
 const { resolvers: electionPostDetailResolvers } = require("./graphql/resolvers/election-post-detail.resolvers");
 const { typeDefs: imageSetTypeDefs } = require("./graphql/schemas/image-set.schema");
 const { resolvers: imageSetResolvers } = require("./graphql/resolvers/image-set.resolvers");
+const { typeDefs: allUsersTypeDefs } = require("./graphql/schemas/all-users.schema");
+const { resolvers: allUsersResolvers } = require("./graphql/resolvers/all-users.resolvers");
+const { typeDefs: delimitationSetTypeDefs } = require("./graphql/schemas/delimitation-set.schema");
+const { resolvers: delimitationSetResolvers } = require("./graphql/resolvers/delimitation-set.resolvers");
+const { typeDefs: electionTypeDefs } = require("./graphql/schemas/election.schema");
+const { resolvers: electionResolvers } = require("./graphql/resolvers/election.resolvers");
+const { typeDefs: electoralZoneTypeDefs } = require("./graphql/schemas/electoral-zone.schema");
+const { typeDefs: accountTypeDefs } = require("./graphql/schemas/account.schema");
+const { resolvers: accountResolvers } = require("./graphql/resolvers/account.resolvers");
+const { isTokenCurrent } = require("./graphql/controllers/session-token");
+const { resolvers: electoralZoneResolvers } = require("./graphql/resolvers/electoral-zone.resolvers");
 
 // ─── Start Apollo Server and attach to Express ──────────────────────────────
 async function startGraphQL() {
@@ -203,6 +214,11 @@ async function startGraphQL() {
       orgPosterTemplateTypeDefs,
       electionPostDetailTypeDefs,
       imageSetTypeDefs,
+      allUsersTypeDefs,
+      delimitationSetTypeDefs,
+      electionTypeDefs,
+      electoralZoneTypeDefs,
+      accountTypeDefs,
     ],
     resolvers: [
       { Upload: GraphQLUpload },
@@ -228,6 +244,11 @@ async function startGraphQL() {
       orgPosterTemplateResolvers,
       electionPostDetailResolvers,
       imageSetResolvers,
+      allUsersResolvers,
+      delimitationSetResolvers,
+      electionResolvers,
+      electoralZoneResolvers,
+      accountResolvers,
     ],
     context: async ({ req, res }) => {
       const authHeader = req.headers.authorization || "";
@@ -243,7 +264,11 @@ async function startGraphQL() {
       if (token) {
         try {
           const payload = jwt.verify(token, JWT_SECRET);
-          user = await getUserWithRoleById(payload.user_id);
+          const row = await getUserWithRoleById(payload.user_id);
+          // Tokens ended by "sign out of all devices" or a password change don't count
+          if (row && isTokenCurrent(payload, row.token_version)) {
+            user = { userid: row.userid, role: row.role };
+          }
         } catch (err) {
           console.warn("❌ JWT verification failed:", err.message);
         }

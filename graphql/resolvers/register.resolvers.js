@@ -4,6 +4,9 @@ const bcrypt = require("bcrypt");
 const jwt = require("jsonwebtoken");
 const { v4: uuidv4 } = require("uuid");
 const pool = require("../../database");
+const { signSessionToken, verifyRequest } = require("../controllers/session-token");
+const { newCode, codeClaims, checkCode } = require("../controllers/one-time-code");
+const { passwordProblem } = require("./account.resolvers");
 const nodemailer = require("nodemailer");
 
 // Config
@@ -76,8 +79,9 @@ function signJwt(payload, expiresIn = TOKEN_TTL) {
 }
 
 async function sendOtp(email, userId) {
-  const otp = Math.floor(100000 + Math.random() * 900000).toString();
-  const token = signJwt({ userId, email, otp }, "15m");
+  const otp = newCode();
+  // The token holds only a keyed hash of the code; the code itself goes by email.
+  const token = signJwt({ userId, email, ...codeClaims("verify-email", userId, otp) }, "15m");
   const expiresAt = new Date(Date.now() + 15 * 60 * 1000).toISOString();
 
   await transporter.sendMail({
@@ -92,7 +96,7 @@ async function sendOtp(email, userId) {
 
 async function findUserByEmail(email) {
   const { rows } = await pool.query(
-    `SELECT ui.id, ui.pass_key FROM users_info ui
+    `SELECT ui.id, ui.pass_key, ui.role_id FROM users_info ui
      JOIN user_emails ue ON ue.user_id = ui.id AND ue.is_primary = TRUE
      WHERE LOWER(ue.email) = LOWER($1)`,
     [email]
@@ -147,8 +151,8 @@ const resolvers = {
       } catch {
         throw new Error("Invalid or expired OTP token.");
       }
-      const { userId, otp } = payload;
-      if (otp_code !== otp) throw new Error("Incorrect OTP code.");
+      const { userId } = payload;
+      checkCode(payload, "verify-email", userId, otp_code);
 
       await pool.query(
         `UPDATE user_emails SET is_verified = TRUE WHERE user_id = $1 AND is_primary = TRUE`,
@@ -159,11 +163,7 @@ const resolvers = {
 
       const userObj = normalizeUser(rows[0]);
       return {
-        token: signJwt({
-          user_id: userId,
-          role_id: rows[0].role_id,
-          is_email_verified: true,
-        }),
+        token: await signSessionToken({ user_id: userId, role_id: rows[0].role_id }, TOKEN_TTL),
         user: userObj,
       };
     },
@@ -177,16 +177,18 @@ const resolvers = {
       if (!rowCount) throw new Error("Email not found.");
 
       const userId = rows[0].user_id;
-      await pool.query(
-        `UPDATE user_emails SET is_verified = FALSE WHERE user_id = $1`,
+      // Anyone can ask for a code, so never touch an address that is already verified.
+      const { rows: state } = await pool.query(
+        `SELECT is_verified FROM user_emails WHERE user_id = $1 AND is_primary = TRUE`,
         [userId]
       );
+      if (state[0]?.is_verified) throw new Error("This email is already verified. Please sign in.");
       const { token: email_otp_token, expiresAt: otp_expires_at } =
         await sendOtp(lowerEmail, userId);
       return { email_otp_token, otp_expires_at };
     },
 
-    async googleAuth(_, { idToken }) {
+    async googleAuth(_, { idToken, rememberMe }) {
       const ticket = await client.verifyIdToken({
         idToken,
         audience: GOOGLE_CLIENT_ID,
@@ -198,18 +200,19 @@ const resolvers = {
       let user = await findUserByEmail(lowerEmail);
       if (!user) {
         const userId = uuidv4().replace(/-/g, "");
-        const dummyHash = await bcrypt.hash(uuidv4(), 10);
+        // No password yet: the user sets one next. An empty password never matches at sign-in.
+        const noPassword = "";
         await pool.query(
           `INSERT INTO users_info (id, pass_key, role_id, number, firstname, lastname,image, created_at)
            VALUES ($1,$2,$3,$4,$5,$6,$7,NOW())`,
-          [userId, dummyHash, DEFAULT_ROLE_ID, `unknown-${Date.now()}`, given_name || "Unknown", family_name || "Unknown", picture || null]
+          [userId, noPassword, DEFAULT_ROLE_ID, `unknown-${Date.now()}`, given_name || "Unknown", family_name || "Unknown", picture || null]
         );
         await pool.query(
           `INSERT INTO user_emails (user_id,email,is_primary,is_verified,created_at)
            VALUES ($1,$2,TRUE,TRUE,NOW())`,
           [userId, lowerEmail]
         );
-        user = { id: userId, pass_key: null };
+        user = { id: userId, pass_key: "", role_id: DEFAULT_ROLE_ID };
       }
       const hasPassword = !!user.pass_key; // true if pass_key is a non‐empty string
       const requiresPassword = !hasPassword; // true if they still need to set one
@@ -220,24 +223,37 @@ const resolvers = {
       const userObj = normalizeUser(rows[0]);
       return {
         requiresPassword,
-        token: signJwt({
-          user_id: user.id,
-          role_id: user.role_id,
-          is_email_verified: true,
-        }),
+        // Same lifetimes as email/password sign-in: 7 days with "Remember me", else the default.
+        token: await signSessionToken(
+          { user_id: user.id, role_id: user.role_id },
+          rememberMe ? "7d" : TOKEN_TTL
+        ),
         user: userObj,
       };
     },
-    async setPassword(_, { userId, newPassword }) {
+    // After Google sign-up: the signed-in user sets their first password.
+    async setPassword(_, { userId, newPassword }, { req }) {
+      const { user_id } = await verifyRequest(req);
+      if (userId !== user_id) throw new Error("You can only set your own password.");
+      const problem = passwordProblem(newPassword);
+      if (problem) throw new Error(problem);
+      const { rows: current } = await pool.query(
+        `SELECT pass_key FROM users_info WHERE id = $1`,
+        [user_id]
+      );
+      if (!current.length) throw new Error("User not found");
+      if (current[0].pass_key) {
+        throw new Error("Your account already has a password. To change it, go to My Account > Login & security.");
+      }
       const hash = await bcrypt.hash(newPassword, 10);
-      await pool.query(`UPDATE users_info SET pass_key = $1 WHERE id = $2`, [
-        hash,
-        userId,
-      ]);
+      await pool.query(
+        `UPDATE users_info SET pass_key = $1 WHERE id = $2 AND pass_key = ''`,
+        [hash, user_id]
+      );
       const { rows, rowCount } = await pool.query(GET_USER_BY_ID_SQL, [userId]);
       if (!rowCount) throw new Error("User not found");
       return {
-        token: signJwt({ user_id: userId, is_email_verified: true }),
+        token: await signSessionToken({ user_id: userId }, TOKEN_TTL),
         user: normalizeUser(rows[0]),
       };
     },

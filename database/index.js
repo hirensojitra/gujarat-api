@@ -29,6 +29,10 @@ const pool = new Pool({
     ssl: {
         rejectUnauthorized: false, // Disable SSL certificate verification if using self-signed certificates
     },
+    // Opening a connection to the database takes about 2 seconds, so keep idle
+    // connections for 5 minutes instead of the default 10 seconds.
+    idleTimeoutMillis: 5 * 60 * 1000,
+    keepAlive: true,
 });
 
 // Test the connection
@@ -37,7 +41,7 @@ pool.connect((err, client, release) => {
         return console.error('Error acquiring client', err.stack);
     }
     console.log('Connected successfully');
-    // release(); // Release the client back to the pool
+    release(); // give the startup check's connection back to the pool
 });
 
 module.exports = pool;

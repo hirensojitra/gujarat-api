@@ -122,7 +122,7 @@ const postController = {
         info_show,
         backgroundurl,
         jsonData,
-        download_counter,
+        0,               // download_counter: a new post starts at 0
         currentUTC,      // $9 => created_at and also reused for updated_at in this query
         published,       // $10
         track,           // $11
@@ -146,10 +146,10 @@ const postController = {
         info_show,
         backgroundurl,
         data,
-        download_counter,
         published,
         track   // <-- Added new field track from req.body
       } = req.body;
+      // download_counter in the body is ignored: only downloads change it.
   
       const jsonData = JSON.stringify(data);
       const currentUTC = new Date().toISOString();
@@ -167,10 +167,9 @@ const postController = {
             backgroundurl = $6,
             data = $7,
             updated_at = $8,
-            download_counter = $9,
-            published = $10,
-            track = $11
-        WHERE id = $12
+            published = $9,
+            track = $10
+        WHERE id = $11
       `;
   
       await pool.query(updateQuery, [
@@ -182,7 +181,6 @@ const postController = {
         backgroundurl,
         jsonData,
         currentIST,
-        download_counter,
         published,
         track,
         id,
@@ -385,16 +383,17 @@ const postController = {
       const currentIST = new Date(currentUTC).toLocaleString("en-US", {
         timeZone: "Asia/Kolkata",
       });
-      const query = `SELECT download_counter FROM post_details WHERE id = $1`;
-      const { rows } = await pool.query(query, [id]);
+      const { rows } = await pool.query(
+        `UPDATE post_details
+            SET download_counter = COALESCE(download_counter, 0) + 1, updated_at = $1
+          WHERE id = $2
+          RETURNING download_counter`,
+        [currentIST, id]
+      );
       if (rows.length === 0) {
         return res.status(404).json({ error: "Data not found" });
       }
-      const currentCounter = rows[0].download_counter;
-      const newCounter = currentCounter + 1;
-      const updateQuery = `UPDATE post_details SET download_counter = $1, updated_at = $2 WHERE id = $3`;
-      await pool.query(updateQuery, [newCounter, currentIST, id]);
-      res.json({ download_counter: newCounter });
+      res.json({ download_counter: rows[0].download_counter });
     } catch (error) {
       console.error("Error updating download counter:", error);
       res.status(500).json({ error: "Internal Server Error" });

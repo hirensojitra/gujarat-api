@@ -1,3 +1,10 @@
+const checkAuth = (user) => {
+  const role = String(user?.role || '').toUpperCase();
+  if (role !== 'ADMINISTRATOR' && role !== 'OWNER') {
+    throw new Error('Unauthorized: Only an administrator or owner can change political parties.');
+  }
+};
+
 const politicalPartyResolvers = {
   Query: {
     getPoliticalParties: async (_, __, { pool }) => {
@@ -20,7 +27,8 @@ const politicalPartyResolvers = {
     },
   },
   Mutation: {
-    createPoliticalParty: async (_, { name, symbol_url, basic_info, is_active }, { pool }) => {
+    createPoliticalParty: async (_, { name, symbol_url, basic_info, is_active }, { pool, user }) => {
+      checkAuth(user);
       try {
         const query = `
           INSERT INTO political_parties (name, symbol_url, basic_info, is_active)
@@ -33,7 +41,8 @@ const politicalPartyResolvers = {
         throw new Error(`Failed to create political party: ${err.message}`);
       }
     },
-    updatePoliticalParty: async (_, { id, name, symbol_url, basic_info, is_active }, { pool }) => {
+    updatePoliticalParty: async (_, { id, name, symbol_url, basic_info, is_active }, { pool, user }) => {
+      checkAuth(user);
       try {
         const fields = [];
         const values = [];
@@ -74,7 +83,8 @@ const politicalPartyResolvers = {
         throw new Error(`Failed to update political party: ${err.message}`);
       }
     },
-    deletePoliticalParty: async (_, { id }, { pool }) => {
+    deletePoliticalParty: async (_, { id }, { pool, user }) => {
+      checkAuth(user);
       try {
         const query = 'DELETE FROM political_parties WHERE id = $1 RETURNING id';
         const result = await pool.query(query, [id]);

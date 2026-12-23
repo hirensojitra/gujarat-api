@@ -4,8 +4,36 @@ const jwt = require("jsonwebtoken");
 const fs = require("fs");
 const path = require("path");
 const pool = require("../../database");
+const { verifyRequest } = require("../controllers/session-token");
 
 const JWT_SECRET = process.env.JWT_SECRET;
+
+/**
+ * Load the subcategory and category of every post in one query, instead of
+ * two queries per post. The PostDetails resolvers below use what this sets.
+ */
+async function attachCategories(posts) {
+  const list = (posts || []).filter(Boolean);
+  const subcategoryOf = (p) => parseInt(p.subcategoryId || p.subcategory_id, 10);
+  const ids = [...new Set(list.map(subcategoryOf).filter((n) => !isNaN(n)))];
+  let byId = new Map();
+  if (ids.length) {
+    const { rows } = await pool.query(
+      `SELECT sc.id, row_to_json(sc) AS subcategory, row_to_json(c) AS category
+         FROM poster_subcategories sc
+         LEFT JOIN poster_categories c ON c.id = sc.category_id
+        WHERE sc.id = ANY($1::int[])`,
+      [ids]
+    );
+    byId = new Map(rows.map((r) => [r.id, r]));
+  }
+  for (const post of list) {
+    const found = byId.get(subcategoryOf(post));
+    post._subcategory = found ? found.subcategory : null;
+    post._category = found ? found.category : null;
+  }
+  return posts;
+}
 
 // Custom JSON scalar for JSONB support
 const JSONScalar = new GraphQLScalarType({
@@ -41,16 +69,7 @@ const JSONScalar = new GraphQLScalarType({
 
 /** Helper: ensure the request is from an ADMIN user */
 async function ensureAdmin(req) {
-  const auth = req.headers.authorization || "";
-  if (!auth.startsWith("Bearer ")) {
-    throw new Error("Not authenticated");
-  }
-  let payload;
-  try {
-    payload = jwt.verify(auth.slice(7), JWT_SECRET);
-  } catch (err) {
-    throw new Error("Invalid or expired token");
-  }
+  const payload = await verifyRequest(req);
   const { rows } = await pool.query(
     `SELECT r.code
        FROM users_info ui
@@ -58,15 +77,17 @@ async function ensureAdmin(req) {
       WHERE ui.id = $1`,
     [payload.user_id]
   );
-  if (!rows.length || (rows[0].code !== "ADMIN" && rows[0].code !== "OWNER")) {
-    throw new Error("Not authorized: ADMIN role required");
+  if (!rows.length || (rows[0].code !== "ADMINISTRATOR" && rows[0].code !== "OWNER")) {
+    throw new Error("Not authorized: Administrator or Owner role required");
   }
 }
 
 /** Build dynamic WHERE clauses for list queries */
-function buildFilters({ search, published, info_show, subcategoryId }) {
-  const clauses = ["deleted = false", "LOWER(title) LIKE $1"];
-  const params = [`%${search.toLowerCase()}%`];
+function buildFilters({ search, published, info_show, subcategoryId, categoryId, deleted = false }) {
+  // Search the title or the post code; % and _ typed by the user are matched literally.
+  const term = String(search || "").trim().toLowerCase().replace(/[\\%_]/g, (c) => "\\" + c);
+  const clauses = [deleted ? "deleted = true" : "deleted = false", "(LOWER(title) LIKE $1 OR LOWER(id) LIKE $1)"];
+  const params = [`%${term}%`];
   let idx = 2;
   if (published !== undefined) {
     clauses.push(`published = $${idx++}`);
@@ -76,11 +97,42 @@ function buildFilters({ search, published, info_show, subcategoryId }) {
     clauses.push(`info_show = $${idx++}`);
     params.push(Boolean(info_show));
   }
-  if (subcategoryId !== undefined) {
+  if (subcategoryId !== undefined && subcategoryId !== null && subcategoryId !== "") {
     clauses.push(`subcategory_id = $${idx++}`);
-    params.push(subcategoryId);
+    params.push(parseInt(subcategoryId, 10));
+  }
+  if (categoryId === "none") {
+    // Posts without a category: no subcategory, or one that no longer exists.
+    clauses.push(
+      `(subcategory_id IS NULL OR NOT EXISTS (SELECT 1 FROM poster_subcategories sc WHERE sc.id = post_details.subcategory_id))`
+    );
+  } else if (categoryId !== undefined && categoryId !== null && categoryId !== "") {
+    clauses.push(
+      `subcategory_id IN (SELECT sc.id FROM poster_subcategories sc WHERE sc.category_id = $${idx++})`
+    );
+    params.push(parseInt(categoryId, 10));
   }
   return { where: clauses.join(" AND "), params, nextIndex: idx };
+}
+
+/**
+ * Columns to read for a post list. A post's design (data) is large, so it is
+ * read only when the request asks for it (or the request is too complex to tell).
+ */
+function listColumns(info) {
+  try {
+    const posts = info.fieldNodes[0].selectionSet.selections.find(
+      (s) => s.kind === "Field" && s.name.value === "posts"
+    );
+    if (!posts) return "id";
+    const sel = posts.selectionSet.selections;
+    if (sel.some((s) => s.kind !== "Field")) return "*";
+    const names = new Set(sel.map((s) => s.name.value));
+    if (names.has("data") || names.has("apiData")) return "*";
+    return "id, deleted, h, w, title, backgroundurl, info, download_counter, info_show, created_at, updated_at, deleted_at, created_by, published, track, subcategory_id, priority_start_date, priority_end_date, priority_weight";
+  } catch {
+    return "*";
+  }
 }
 
 const resolvers = {
@@ -89,6 +141,7 @@ const resolvers = {
 
   PostDetails: {
     async subcategory(post, _, { pool }) {
+      if ("_subcategory" in post) return post._subcategory; // already loaded
       const subcategoryIdStr = post.subcategoryId || post.subcategory_id;
       if (!subcategoryIdStr) return null;
       const subcategoryId = parseInt(subcategoryIdStr, 10);
@@ -102,6 +155,7 @@ const resolvers = {
       return rows[0];
     },
     async category(post, _, { pool }) {
+      if ("_category" in post) return post._category; // already loaded
       const subcategoryIdStr = post.subcategoryId || post.subcategory_id;
       if (!subcategoryIdStr) return null;
       const subcategoryId = parseInt(subcategoryIdStr, 10);
@@ -130,12 +184,15 @@ const resolvers = {
         order = "desc",
         published,
         info_show,
-        subcategoryId,
-      }
+        subcategory_id,
+        category_id,
+      },
+      _ctx,
+      info
     ) {
       const offset = (page - 1) * limit;
       const validOrder = order.toLowerCase() === "desc" ? "DESC" : "ASC";
-      const validSortColumns = ["id", "title", "created_at"];
+      const validSortColumns = ["id", "title", "created_at", "download_counter"];
       const sortColumn = validSortColumns.includes(sortBy)
         ? sortBy
         : "created_at";
@@ -144,10 +201,11 @@ const resolvers = {
         search,
         published,
         info_show,
-        subcategoryId,
+        subcategoryId: subcategory_id,
+        categoryId: category_id,
       });
       const listSql = `
-        SELECT * FROM post_details
+        SELECT ${listColumns(info)} FROM post_details
         WHERE ${where}
         ORDER BY ${sortColumn} ${validOrder}
         LIMIT $${nextIndex} OFFSET $${nextIndex + 1};
@@ -162,6 +220,7 @@ const resolvers = {
       const { rows: cntRows } = await pool.query(countSql, params);
       const total = parseInt(cntRows[0].count, 10);
 
+      await attachCategories(posts);
       return {
         posts,
         pagination: {
@@ -173,8 +232,14 @@ const resolvers = {
     },
 
     async getPostById(_, { id }) {
+      // The post with its subcategory and category, in one query.
       const { rows } = await pool.query(
-        `SELECT *, subcategory_id as \"subcategoryId\" FROM post_details WHERE id = $1`,
+        `SELECT p.*, p.subcategory_id AS "subcategoryId",
+                row_to_json(sc) AS "_subcategory", row_to_json(c) AS "_category"
+           FROM post_details p
+           LEFT JOIN poster_subcategories sc ON sc.id::text = p.subcategory_id::text
+           LEFT JOIN poster_categories c ON c.id = sc.category_id
+          WHERE p.id = $1`,
         [id]
       );
       return rows[0];
@@ -188,37 +253,34 @@ const resolvers = {
         search = "",
         sortBy = "deleted_at",
         order = "desc",
-      }
+      },
+      { req },
+      info
     ) {
+      await ensureAdmin(req);
+      page = Math.max(1, parseInt(page, 10) || 1);
+      limit = Math.min(100, Math.max(1, parseInt(limit, 10) || 12));
       const offset = (page - 1) * limit;
-      const validOrder = order.toLowerCase() === "desc" ? "DESC" : "ASC";
-      const validSortColumns = ["id", "title", "deleted_at"];
-      const sortColumn = validSortColumns.includes(sortBy)
-        ? sortBy
-        : "deleted_at";
+      const validOrder = String(order).toLowerCase() === "asc" ? "ASC" : "DESC";
+      const validSortColumns = ["deleted_at", "title", "download_counter"];
+      const sortColumn = validSortColumns.includes(sortBy) ? sortBy : "deleted_at";
 
-      const searchQ = `%${search.toLowerCase()}%`;
+      const { where, params, nextIndex } = buildFilters({ search, deleted: true });
       const listSql = `
-        SELECT * FROM post_details
-        WHERE deleted = true
-          AND LOWER(title) LIKE $1
-        ORDER BY ${sortColumn} ${validOrder}
-        LIMIT $2 OFFSET $3;
+        SELECT ${listColumns(info)} FROM post_details
+        WHERE ${where}
+        ORDER BY ${sortColumn} ${validOrder} NULLS LAST, id
+        LIMIT $${nextIndex} OFFSET $${nextIndex + 1};
       `;
-      const { rows: posts } = await pool.query(listSql, [
-        searchQ,
-        limit,
-        offset,
-      ]);
+      const { rows: posts } = await pool.query(listSql, [...params, limit, offset]);
 
-      const countSql = `
-        SELECT COUNT(*) AS count FROM post_details
-        WHERE deleted = true
-          AND LOWER(title) LIKE $1;
-      `;
-      const { rows: cnt } = await pool.query(countSql, [searchQ]);
+      const { rows: cnt } = await pool.query(
+        `SELECT COUNT(*) AS count FROM post_details WHERE ${where}`,
+        params
+      );
       const total = parseInt(cnt[0].count, 10);
 
+      await attachCategories(posts);
       return {
         posts,
         pagination: {
@@ -254,16 +316,13 @@ const resolvers = {
     async updateDownloadCounter(_, { id }) {
       const now = new Date().toISOString();
       const { rows } = await pool.query(
-        `SELECT download_counter FROM post_details WHERE id = $1`,
-        [id]
+        `UPDATE post_details
+            SET download_counter = COALESCE(download_counter, 0) + 1, updated_at = $1
+          WHERE id = $2
+          RETURNING download_counter`,
+        [now, id]
       );
-      const curr = rows[0]?.download_counter ?? 0;
-      const next = curr + 1;
-      await pool.query(
-        `UPDATE post_details SET download_counter = $1, updated_at = $2 WHERE id = $3`,
-        [next, now, id]
-      );
-      return next;
+      return rows[0]?.download_counter ?? 0;
     },
   },
 
@@ -280,11 +339,11 @@ const resolvers = {
         info_show,
         backgroundurl,
         data,
-        download_counter,
         published,
         track,
         subcategory_id,
       } = input;
+      // download_counter in the input is ignored: only downloads change it.
 
       const now = new Date().toISOString();
       const normalizedSubcategoryId = subcategory_id || null;
@@ -325,7 +384,7 @@ const resolvers = {
           info_show,
           backgroundurl,
           normalizedData ? JSON.stringify(normalizedData) : null,
-          download_counter || 0,
+          0,
           now,
           now,
           published,
@@ -343,7 +402,6 @@ const resolvers = {
           info_show,
           backgroundurl,
           data: normalizedData,
-          download_counter,
           published,
           track,
           subcategory_id: normalizedSubcategoryId,

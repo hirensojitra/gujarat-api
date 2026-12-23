@@ -393,6 +393,7 @@ const typeDefs = gql`
       published: Boolean
       info_show: Boolean
       subcategory_id: ID
+      category_id: ID
     ): PostListResponse!
     getPostById(id: String!): PostDetails
 

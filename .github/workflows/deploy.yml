@@ -1,0 +1,68 @@
+name: Deploy API
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+  workflow_dispatch:
+
+# One deploy at a time; a newer push waits for the running one instead of cancelling it.
+concurrency:
+  group: deploy-api
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Syntax-check every JavaScript file
+        run: |
+          set -e
+          git ls-files '*.js' | while read -r f; do node --check "$f"; done
+          echo "checked $(git ls-files '*.js' | wc -l) files"
+
+      - name: Lint deploy scripts
+        run: shellcheck -S warning deploy/*.sh
+
+      - name: Test deploy scripts (good deploy, rollback, .env/uploads kept)
+        run: bash deploy/test-deploy-scripts.sh
+
+  deploy:
+    needs: check
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    environment: production
+    env:
+      HOST: ${{ secrets.DEPLOY_HOST }}
+      PORT: ${{ secrets.DEPLOY_PORT || '22' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up SSH
+        env:
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          echo "SSH=ssh -i $HOME/.ssh/deploy_key -p $PORT -o BatchMode=yes -o StrictHostKeyChecking=yes" >> "$GITHUB_ENV"
+
+      - name: Upload code to the server
+        # .env, uploads/ and node_modules/ are never sent; the server keeps its own.
+        run: |
+          rsync -az --delete \
+            --exclude=/.git/ --exclude=/.github/ --exclude=/node_modules/ \
+            --exclude=/.env --exclude=/uploads/ --exclude='*.rar' \
+            -e "$SSH" ./ "deploy@$HOST:incoming/api/"
+
+      - name: Install, restart and health-check
+        run: $SSH "deploy@$HOST" sudo -n /usr/local/sbin/postnew-deploy-api
