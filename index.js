@@ -14,9 +14,32 @@ const JWT_SECRET = process.env.JWT_SECRET;
 // The web server in front of the API runs on this machine: trust the visitor
 // address it reports (X-Forwarded-For). Change with TRUST_PROXY if that moves.
 app.set("trust proxy", process.env.TRUST_PROXY || "loopback");
+
+// ─── Security headers ───────────────────────────────────────────────────────
+// No-sniff, no framing, strict referrer, HSTS and no "X-Powered-By". The API
+// sends data and images only, so no content policy here (it would break the
+// Apollo test page). Images may be shown on other sites (shared posters).
+const helmet = require("helmet");
+app.use(
+  helmet({
+    contentSecurityPolicy: false,
+    crossOriginEmbedderPolicy: false,
+    crossOriginResourcePolicy: { policy: "cross-origin" },
+    referrerPolicy: { policy: "strict-origin-when-cross-origin" },
+  })
+);
+
+// ─── Signing key check ──────────────────────────────────────────────────────
+if (!process.env.JWT_SECRET || process.env.JWT_SECRET.length < 32) {
+  console.warn(
+    "JWT_SECRET is missing or shorter than 32 characters. Sign-in tokens are only as safe as this key: " +
+      "set a long random one (see deploy/README.md, 'Changing the signing key')."
+  );
+}
 const limiter = require("./graphql/controllers/attempt-limiter");
 const { describe: describeClient } = require("./graphql/controllers/client-ip");
 const sessionToken = require("./graphql/controllers/session-token");
+const twoStep = require("./graphql/controllers/two-step");
 // Lets sign-in code set the HttpOnly session cookie on the current response.
 app.use(sessionToken.sessionContext);
 
@@ -43,6 +66,29 @@ app.use((req, res, next) => {
 // What the server sees for your request: open it in a browser to check that
 // per-visitor limits are on. Shows only your own address.
 app.get("/api/v1/client-check", (req, res) => res.json(describeClient(req)));
+
+// Content-policy reports from www.postnew.in (report-only for now). Each
+// distinct problem is logged once per run, so the log stays readable:
+//   journalctl -u <api service> | grep "CSP would block"
+const cspSeen = new Set();
+app.post(
+  "/api/v1/csp-report",
+  express.json({ type: ["application/csp-report", "application/reports+json", "application/json"], limit: "20kb" }),
+  (req, res) => {
+    const list = Array.isArray(req.body) ? req.body.map((r) => r && r.body) : [req.body && req.body["csp-report"]];
+    for (const r of list) {
+      if (!r) continue;
+      const directive = String(r["effective-directive"] || r.effectiveDirective || r["violated-directive"] || "").slice(0, 60);
+      const blocked = String(r["blocked-uri"] || r.blockedURL || "").replace(/^(https?:\/\/[^/]+).*/, "$1").slice(0, 120);
+      const page = String(r["document-uri"] || r.documentURL || "").replace(/[?#].*/, "").slice(0, 120);
+      const key = directive + " " + blocked;
+      if (cspSeen.has(key) || cspSeen.size > 500) continue;
+      cspSeen.add(key);
+      console.warn(`CSP would block: ${directive} ${blocked || "(inline)"} on ${page}`);
+    }
+    res.status(204).end();
+  }
+);
 app.use(express.urlencoded({ extended: false }));
 app.use(bodyParser.json());
 app.options("/graphql", cors(corsOptions));
@@ -196,6 +242,8 @@ const { resolvers: electionResolvers } = require("./graphql/resolvers/election.r
 const { typeDefs: electoralZoneTypeDefs } = require("./graphql/schemas/electoral-zone.schema");
 const { typeDefs: accountTypeDefs } = require("./graphql/schemas/account.schema");
 const { resolvers: accountResolvers } = require("./graphql/resolvers/account.resolvers");
+const { typeDefs: twoStepTypeDefs } = require("./graphql/schemas/two-step.schema");
+const { resolvers: twoStepResolvers } = require("./graphql/resolvers/two-step.resolvers");
 const { resolvers: electoralZoneResolvers } = require("./graphql/resolvers/electoral-zone.resolvers");
 
 // ─── Start Apollo Server and attach to Express ──────────────────────────────
@@ -230,6 +278,7 @@ async function startGraphQL() {
       electionTypeDefs,
       electoralZoneTypeDefs,
       accountTypeDefs,
+      twoStepTypeDefs,
     ],
     resolvers: [
       { Upload: GraphQLUpload },
@@ -260,6 +309,7 @@ async function startGraphQL() {
       electionResolvers,
       electoralZoneResolvers,
       accountResolvers,
+      twoStepResolvers,
     ],
     // Session tokens are blanked in responses for pages that use the cookie.
     plugins: [sessionToken.stripBodyTokensPlugin],
@@ -274,11 +324,16 @@ async function startGraphQL() {
           const payload = await sessionToken.verifySessionToken(token);
           const row = await getUserWithRoleById(payload.user_id);
           if (row) {
+            // Admin powers need a verified email address (and two-step
+            // sign-in when REQUIRE_ADMIN_TWO_STEP is on): until then the
+            // account counts as the lowest role.
+            const isAdminRole = row.role === "OWNER" || row.role === "ADMINISTRATOR";
+            const blocked =
+              !payload.email_verified ||
+              (isAdminRole && (await twoStep.adminNeedsTwoStep(payload.user_id)));
             user = {
               userid: row.userid,
-              // Admin powers need a verified email address: until then the
-              // account counts as the lowest role.
-              role: payload.email_verified ? row.role : "VIEWER",
+              role: blocked ? "VIEWER" : row.role,
               email_verified: payload.email_verified,
             };
           }

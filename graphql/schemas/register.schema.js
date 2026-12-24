@@ -5,6 +5,8 @@ const typeDefs = gql`
     token: String 
     requiresPassword: Boolean!
     user: UserPublicInfo!
+    twoFactorRequired: Boolean
+    twoFactorChallenge: String
   }
 
   type RegisterPayload {

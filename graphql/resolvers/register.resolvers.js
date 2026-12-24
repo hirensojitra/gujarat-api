@@ -8,6 +8,9 @@ const { signSessionToken, verifyRequest } = require("../controllers/session-toke
 const { newCode, codeClaims, checkCode } = require("../controllers/one-time-code");
 const { passwordProblem } = require("./account.resolvers");
 const limiter = require("../controllers/attempt-limiter");
+const twoStep = require("../controllers/two-step");
+const store = require("../controllers/security-store");
+const { sendSecurityAlert } = require("../controllers/mailer");
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const nodemailer = require("nodemailer");
@@ -154,7 +157,7 @@ const resolvers = {
       };
     },
 
-    async verifyEmailOtp(_, { token, otp_code }) {
+    async verifyEmailOtp(_, { token, otp_code }, { req } = {}) {
       let payload;
       try {
         payload = jwt.verify(token, JWT_SECRET);
@@ -172,10 +175,13 @@ const resolvers = {
       if (!rowCount) throw new Error("User not found after verification.");
 
       const userObj = normalizeUser(rows[0]);
-      return {
-        token: await signSessionToken({ user_id: userId, role_id: rows[0].role_id }, TOKEN_TTL),
-        user: userObj,
-      };
+      const result = await twoStep.sessionOrChallenge({
+        user: { user_id: userId, role_id: rows[0].role_id },
+        rememberMe: TOKEN_TTL === "7d",
+        method: "email-code",
+        req,
+      });
+      return { ...result, user: userObj };
     },
 
     async resendEmailOtp(_, { email }, { req } = {}) {
@@ -198,7 +204,7 @@ const resolvers = {
       return { email_otp_token, otp_expires_at };
     },
 
-    async googleAuth(_, { idToken, rememberMe }) {
+    async googleAuth(_, { idToken, rememberMe }, { req } = {}) {
       const ticket = await client.verifyIdToken({
         idToken,
         audience: GOOGLE_CLIENT_ID,
@@ -208,6 +214,7 @@ const resolvers = {
 
       const lowerEmail = email.toLowerCase();
       let user = await findUserByEmail(lowerEmail);
+      const existing = !!user;
       if (user) {
         // Google has just proved this address. If our account for it was never
         // verified, its password was set by someone who never proved the address
@@ -252,15 +259,21 @@ const resolvers = {
       ]);
       if (!rowCount) throw new Error("User not found after verification.");
       const userObj = normalizeUser(rows[0]);
-      return {
+      // An account that had a password, signing in with Google the first time.
+      if (existing && !(await store.hasEarlierSignIn(user.id, "google"))) {
+        sendSecurityAlert(user.id, "first sign-in with Google", [
+          "Your PostNew account was signed in to with Google for the first time.",
+        ], { device: store.describeDevice(req) });
+      }
+      // Same lifetimes as email/password sign-in: 7 days with "Remember me", else 1 day.
+      const result = await twoStep.sessionOrChallenge({
+        user: { user_id: user.id, role_id: rows[0].role_id || user.role_id },
+        rememberMe,
+        method: "google",
+        req,
         requiresPassword,
-        // Same lifetimes as email/password sign-in: 7 days with "Remember me", else the default.
-        token: await signSessionToken(
-          { user_id: user.id, role_id: user.role_id },
-          rememberMe ? "7d" : TOKEN_TTL
-        ),
-        user: userObj,
-      };
+      });
+      return { ...result, user: userObj };
     },
     // After Google sign-up: the signed-in user sets their first password.
     async setPassword(_, { userId, newPassword }, { req }) {

@@ -42,6 +42,12 @@ const typeDefs = gql`
   type AuthPayload {
     token: String
     user: UserPublicInfo!
+    "True when a code from the authenticator app is needed next (no session yet)."
+    twoFactorRequired: Boolean
+    "Pass to completeTwoStepSignIn with the code. Valid for 5 minutes."
+    twoFactorChallenge: String
+    "After Google sign-up: the user sets a password next."
+    requiresPassword: Boolean
   }
 
   input LoginInput {

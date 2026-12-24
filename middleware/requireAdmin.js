@@ -25,6 +25,10 @@ async function requireAdmin(req, res, next) {
     if (code !== "ADMINISTRATOR" && code !== "OWNER") {
       return res.status(403).json({ error: "Administrator or Owner role required." });
     }
+    const twoStep = require("../graphql/controllers/two-step");
+    if (await twoStep.adminNeedsTwoStep(payload.user_id)) {
+      return res.status(403).json({ error: twoStep.ADMIN_TWO_STEP_MESSAGE });
+    }
     req.user = payload;
     return next();
   } catch (err) {

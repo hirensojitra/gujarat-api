@@ -4,6 +4,9 @@ const bcrypt = require("bcrypt");
 const jwt = require("jsonwebtoken");
 const pool = require("../../database");
 const { signSessionToken, verifyRequest } = require("../controllers/session-token");
+const twoStep = require("../controllers/two-step");
+const store = require("../controllers/security-store");
+const { sendSecurityAlert } = require("../controllers/mailer");
 const { newCode, codeClaims, checkCode } = require("../controllers/one-time-code");
 const { passwordProblem } = require("./account.resolvers");
 const limiter = require("../controllers/attempt-limiter");
@@ -60,9 +63,6 @@ function normaliseUser(r) {
   };
 }
 
-function signToken({ user_id, role_id }) {
-  return signSessionToken({ user_id, role_id }, "1d");
-}
 
 const JWT_SECRET = process.env.JWT_SECRET;
 
@@ -123,7 +123,7 @@ const resolvers = {
     },
 
     // ─── Step 2: resetPasswordByOtp ─────────────────────────
-    async resetPasswordByOtp(_, { token, otp_code, new_pass_key }) {
+    async resetPasswordByOtp(_, { token, otp_code, new_pass_key }, { req } = {}) {
       // 1) verify the OTP token
       let payload;
       try {
@@ -159,13 +159,16 @@ const resolvers = {
         throw new Error("User not found after password reset.");
       }
       const userRow = rows[0];
-      const authToken = await signToken(userRow);
-      const userObj = normaliseUser(userRow);
-
-      return {
-        token: authToken,
-        user: userObj,
-      };
+      sendSecurityAlert(userId, "your password was reset", [
+        "The password for your PostNew account was reset with a code sent to this email. All devices were signed out.",
+      ], { device: store.describeDevice(req) });
+      // Two-step sign-in still applies: the code from email isn't enough.
+      const result = await twoStep.sessionOrChallenge({
+        user: { user_id: userId, role_id: userRow.role_id },
+        method: "reset",
+        req,
+      });
+      return { ...result, user: normaliseUser(userRow) };
     },
     // Changing the password while signed in is changePassword (account.resolvers.js).
   },

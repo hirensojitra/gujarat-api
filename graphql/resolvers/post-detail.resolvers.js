@@ -80,6 +80,7 @@ async function ensureAdmin(req) {
   if (!rows.length || (rows[0].code !== "ADMINISTRATOR" && rows[0].code !== "OWNER")) {
     throw new Error("Not authorized: Administrator or Owner role required");
   }
+  await require("../controllers/two-step").assertAdminTwoStep(payload.user_id);
 }
 
 /** A post id that is safe to use in a file name (no slashes, dots or spaces). */

@@ -159,3 +159,58 @@ SESSION_BODY_TOKENS=off
 
 Then no API answer contains a sign-in token at all. Until then, answers to
 pages from before this change still include one.
+
+## Two-step sign-in, alerts and the sign-in log
+
+Anyone can turn on two-step sign-in in Settings, Security: after the password
+(or Google, or a password reset) they enter a code from an authenticator app,
+or one of 10 single-use recovery codes. The API makes its two tables
+(`user_two_factor`, `sign_in_log`) itself; if its database user may not create
+tables, run `database/security_tables.sql` once by hand.
+
+Optional settings in the server's `.env`:
+
+- `REQUIRE_ADMIN_TWO_STEP=on`: Owners and Administrators can't use admin
+  tools until they turn two-step sign-in on (they can still sign in and turn
+  it on). Turn this on only after your own account has it on.
+- `TOTP_ENC_KEY=<long random text>`: the key that encrypts the stored app
+  secrets. Without it, a key made from `JWT_SECRET` is used, so changing
+  `JWT_SECRET` would make everyone's app codes stop working (they'd sign in with
+  a recovery code and set it up again). Set it once and never change it.
+
+Emails are sent for: password changed, added or reset; first sign-in with
+Google; sign-in paused after 10 wrong passwords; two-step turned on or off; new
+recovery codes; a recovery code used. The sign-in log keeps 90 days; each user
+sees their own in Settings, Security, and an Owner can switch to all accounts.
+
+## Changing the signing key (`JWT_SECRET`)
+
+It should be at least 32 random characters (the API warns at startup if not).
+To make one: `node -e "console.log(require('crypto').randomBytes(48).toString('base64url'))"`.
+Changing it signs everyone out and voids codes already emailed. If
+`TOTP_ENC_KEY` isn't set, set it to the old `JWT_SECRET` value first (see above).
+
+## Database certificate
+
+The API encrypts its database connection but, by default, doesn't check the
+database's certificate (it warns at startup). To check what works, on the
+server, in the API folder:
+
+```
+node deploy/check-db-cert.js
+```
+
+It prints the line to add to `.env` (`DB_SSL_VERIFY=on`, or
+`DB_SSL_CA=/path/to/ca.crt`), then restart the API. `DB_SSL=off` is only for a
+database on the same machine.
+
+## Website content policy (report-only)
+
+The website sends a content policy in report-only mode: browsers block nothing
+but report what they would block. After a week, look at the reports:
+
+```
+journalctl -u <api service> --since "7 days ago" | grep "CSP would block"
+```
+
+and send them to the developer, so the policy can be completed and enforced.

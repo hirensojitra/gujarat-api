@@ -10,6 +10,9 @@ const {
   authTimeOf,
 } = require("../controllers/session-token");
 const limiter = require("../controllers/attempt-limiter");
+const store = require("../controllers/security-store");
+const { sendSecurityAlert } = require("../controllers/mailer");
+const twoStep = require("../controllers/two-step");
 
 
 /* ───────────────────────── helpers ────────────────────────────────────── */
@@ -106,18 +109,36 @@ const resolvers = {
         throw new Error("Invalid email or password.");
       }
       limiter.loginFromIp(req);
-      limiter.loginAttempt(loginId);
+      try {
+        limiter.loginAttempt(loginId);
+      } catch (err) {
+        // Locked: tell the account's owner once per lock.
+        const { rows: locked } = await pool.query(LOGIN_SQL, [loginId]);
+        if (locked[0] && limiter.onceIn("lock-alert", locked[0].user_id)) {
+          store.logSignIn({ userId: locked[0].user_id, loginId, method: "password", outcome: "locked", req });
+          sendSecurityAlert(locked[0].user_id, "sign-in paused after wrong passwords", [
+            "Someone entered the wrong password for your PostNew account 10 times, so signing in with a password is paused for 15 minutes.",
+            "If it was you, wait and try again, or reset your password.",
+          ], { device: store.describeDevice(req) });
+        }
+        throw err;
+      }
       const { rows, rowCount } = await pool.query(LOGIN_SQL, [loginId]);
-      if (!rowCount) throw new Error("Invalid email or password.");
+      if (!rowCount) {
+        store.logSignIn({ loginId, method: "password", outcome: "wrong-password", req });
+        throw new Error("Invalid email or password.");
+      }
       const u = rows[0];
       // Accounts made with Google have no password until the user sets one.
       const match = !!u.pass_key && (await bcrypt.compare(pass_key, u.pass_key));
-      if (!match) throw new Error("Invalid email or password.");
+      if (!match) {
+        store.logSignIn({ userId: u.user_id, loginId, method: "password", outcome: "wrong-password", req });
+        throw new Error("Invalid email or password.");
+      }
       limiter.loginSucceeded(loginId);
-      return {
-        token: await signToken(u, rememberMe),
-        user: normaliseUser(u),
-      };
+      // A session, or (two-step sign-in on) a challenge for the code.
+      const result = await twoStep.sessionOrChallenge({ user: u, rememberMe, method: "password", req });
+      return { ...result, user: normaliseUser(u) };
     },
 
     async signOut(_, __, { req, res } = {}) {

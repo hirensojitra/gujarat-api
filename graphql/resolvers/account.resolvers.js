@@ -11,6 +11,9 @@ const {
 } = require("../controllers/session-token");
 
 // Same rule as the database check on user_usernames.username
+const { sendSecurityAlert } = require("../controllers/mailer");
+const { describeDevice } = require("../controllers/security-store");
+
 const USERNAME_RE = /^[a-zA-Z][a-zA-Z0-9_]{2,29}$/;
 const RESERVED = new Set([
   "admin", "administrator", "owner", "root", "support", "help", "postnew",
@@ -121,6 +124,11 @@ const resolvers = {
         // A new password signs out every other device.
         const token = await restartSessions(client, payload);
         await client.query("COMMIT");
+        sendSecurityAlert(payload.user_id, row.pass_key ? "your password was changed" : "a password was added", [
+          row.pass_key
+            ? "The password for your PostNew account was changed. Other devices were signed out."
+            : "A password was added to your PostNew account, so it can now also sign in with email and password.",
+        ], { device: describeDevice(req) });
         return { token, user: normaliseUser(await loadUser(payload.user_id)) };
       } catch (err) {
         await client.query("ROLLBACK");

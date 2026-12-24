@@ -49,6 +49,19 @@ module.exports = {
   loginAttempt: (loginId) =>
     take("login", loginId, 10, 15 * MIN, "Too many sign-in attempts for this account."),
   loginSucceeded: (loginId) => clear("login", loginId),
+  /** 5 wrong two-step codes per account in 15 minutes. */
+  twoStepAttempt: (userId) =>
+    take("two-step", userId, 5, 15 * MIN, "Too many wrong codes."),
+  twoStepSucceeded: (userId) => clear("two-step", userId),
+  /** True the first time it is asked for `key` within the window (one alert per lock). */
+  onceIn: (name, key, windowMs = 15 * MIN) => {
+    try {
+      take("once-" + name, key, 1, windowMs, "");
+      return true;
+    } catch {
+      return false;
+    }
+  },
   /** 5 code emails per address per hour (sign-up, resend, password reset together). */
   codeEmail: (email) =>
     take("code-email", email, 5, 60 * MIN, "Too many codes were sent to this email."),
