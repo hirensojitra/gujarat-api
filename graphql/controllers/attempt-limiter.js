@@ -80,6 +80,11 @@ module.exports = {
   codeEmailFromIp: (req) =>
     takeIp("code-ip", req, 10, 60 * MIN, "Too many codes were requested from this network."),
   /** 60 poster-form saves per visitor in 10 minutes. */
+  /** 5 opt-out requests per visitor an hour, and 3 a day per number: stops mass opt-outs. */
+  optOutFromIp: (req) =>
+    takeIp("optout-ip", req, 5, 60 * MIN, "Too many requests. Try again later."),
+  optOutForNumber: (mobile) =>
+    take("optout-number", mobile, 3, 24 * 60 * MIN, "Too many requests. Try again later."),
   trackFromIp: (req) =>
     takeIp("track-ip", req, 60, 10 * MIN, "Too many submissions from this network."),
   /** General ceiling: 600 API requests per visitor per minute. Returns false when over. */
