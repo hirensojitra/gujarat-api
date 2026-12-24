@@ -416,7 +416,6 @@ const typeDefs = gql`
     softDeletePost(id: String!): Boolean!
     recoverPost(id: String!): Boolean!
     hardDeletePost(id: String!): Boolean!
-    uploadThumbnail(postId: String!, file: Upload!): String!
   }
 `;
 

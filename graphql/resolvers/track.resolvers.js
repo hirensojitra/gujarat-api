@@ -138,10 +138,12 @@ const resolvers = {
       const client = await pool.connect();
       try {
         const poster = await client.query(
-          'SELECT 1 FROM post_details WHERE id = $1 AND deleted = false',
+          'SELECT track FROM post_details WHERE id = $1 AND deleted = false',
           [imgParam]
         );
         if (!poster.rows.length) throw new Error('Poster not found');
+        // Only posters with tracking switched on keep what visitors typed.
+        if (poster.rows[0].track !== true) return { message: 'Tracking is off for this poster' };
 
         const keysArray = JSON.stringify(Object.keys(clean));
         let keySetId;

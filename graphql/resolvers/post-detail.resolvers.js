@@ -3,6 +3,7 @@ const { GraphQLScalarType, Kind } = require("graphql");
 const jwt = require("jsonwebtoken");
 const fs = require("fs");
 const path = require("path");
+const crypto = require("crypto");
 const pool = require("../../database");
 const { verifyRequest, verifyRequestVerified } = require("../controllers/session-token");
 
@@ -382,7 +383,13 @@ const resolvers = {
 
       if (!id) {
         // --- ADD POST ---
-        const newId = Math.random().toString(36).substr(2, 9);
+        // 9 random letters/digits, checked against existing posts.
+        let newId;
+        for (;;) {
+          newId = Array.from(crypto.randomBytes(9), (b) => "abcdefghijklmnopqrstuvwxyz0123456789"[b % 36]).join("");
+          const { rows: taken } = await pool.query("SELECT 1 FROM post_details WHERE id = $1", [newId]);
+          if (!taken.length) break;
+        }
         const sql = `
       INSERT INTO post_details
         (id, deleted, h, w, title, info, info_show,
@@ -455,11 +462,19 @@ const resolvers = {
         const sql = `
       UPDATE post_details
          SET ${sets.join(", ")}
-       WHERE id = $${idx}
+       WHERE id = $${idx} AND deleted = false
       RETURNING *;
     `;
 
         const { rows } = await pool.query(sql, vals);
+        if (!rows.length) {
+          const { rows: found } = await pool.query("SELECT deleted FROM post_details WHERE id = $1", [id]);
+          throw new Error(
+            found.length
+              ? "This post is in Deleted posts. Restore it before saving changes."
+              : "This post no longer exists. Use Save as copy to keep your work."
+          );
+        }
         return rows[0];
       }
     },
@@ -508,30 +523,6 @@ const resolvers = {
         }
       }
       return true;
-    },
-
-    // thumbnail upload
-    async uploadThumbnail(_, { postId, file }, { req }) {
-      await ensureAdmin(req);
-
-      if (!isSafeId(postId)) throw new Error("Invalid post id");
-      const { createReadStream, filename } = await file;
-      const ext = path.extname(filename || "").toLowerCase();
-      if (![".jpg", ".jpeg", ".png", ".webp"].includes(ext)) {
-        throw new Error("Thumbnail must be a .jpg, .png or .webp image");
-      }
-      const dest = path.join(
-        __dirname,
-        "../../public/thumb-images",
-        `${postId}${ext}`
-      );
-      await new Promise((res, rej) => {
-        createReadStream()
-          .pipe(fs.createWriteStream(dest))
-          .on("finish", res)
-          .on("error", rej);
-      });
-      return `/thumb-images/${postId}${ext}`;
     },
   },
 };
