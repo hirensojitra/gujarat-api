@@ -82,6 +82,21 @@ async function ensureAdmin(req) {
   }
 }
 
+/** A post id that is safe to use in a file name (no slashes, dots or spaces). */
+function isSafeId(id) {
+  return typeof id === "string" && /^[A-Za-z0-9_-]{1,100}$/.test(id);
+}
+
+/** True for a signed-in Administrator or Owner; false for anyone else (never throws). */
+async function isAdmin(req) {
+  try {
+    await ensureAdmin(req);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** Build dynamic WHERE clauses for list queries */
 function buildFilters({ search, published, info_show, subcategoryId, categoryId, deleted = false }) {
   // Search the title or the post code; % and _ typed by the user are matched literally.
@@ -187,9 +202,13 @@ const resolvers = {
         subcategory_id,
         category_id,
       },
-      _ctx,
+      { req },
       info
     ) {
+      // Drafts are only listed for an Administrator or Owner.
+      if (published !== true && !(await isAdmin(req))) published = true;
+      page = Math.max(1, parseInt(page, 10) || 1);
+      limit = Math.min(100, Math.max(1, parseInt(limit, 10) || 12));
       const offset = (page - 1) * limit;
       const validOrder = order.toLowerCase() === "desc" ? "DESC" : "ASC";
       const validSortColumns = ["id", "title", "created_at", "download_counter"];
@@ -446,32 +465,47 @@ const resolvers = {
     async softDeletePost(_, { id }, { req }) {
       await ensureAdmin(req);
       const now = new Date().toISOString();
-      await pool.query(
+      const { rowCount } = await pool.query(
         `UPDATE post_details
             SET deleted = true,
                 published = false,
                 deleted_at = $1
-          WHERE id = $2`,
+          WHERE id = $2 AND deleted = false`,
         [now, id]
       );
+      if (!rowCount) throw new Error("Post not found or already deleted");
       return true;
     },
 
     async recoverPost(_, { id }, { req }) {
       await ensureAdmin(req);
-      await pool.query(
+      // Comes back unpublished (as a draft): it was unpublished when deleted.
+      const { rowCount } = await pool.query(
         `UPDATE post_details
             SET deleted = false,
                 deleted_at = NULL
-          WHERE id = $1`,
+          WHERE id = $1 AND deleted = true`,
         [id]
       );
+      if (!rowCount) throw new Error("Post not found in deleted posts");
       return true;
     },
 
     async hardDeletePost(_, { id }, { req }) {
       await ensureAdmin(req);
-      await pool.query(`DELETE FROM post_details WHERE id = $1`, [id]);
+      // Only a post already in Deleted posts can be deleted forever.
+      const { rowCount } = await pool.query(
+        `DELETE FROM post_details WHERE id = $1 AND deleted = true`,
+        [id]
+      );
+      if (!rowCount) throw new Error("Post not found in deleted posts");
+      // Its thumbnail goes too (tracking data is kept; it has its own delete).
+      if (isSafeId(id)) {
+        const thumbDir = path.join(__dirname, "../../uploads/thumb");
+        for (const ext of [".jpg", ".jpeg", ".png", ".webp"]) {
+          fs.promises.unlink(path.join(thumbDir, id + ext)).catch(() => {});
+        }
+      }
       return true;
     },
 
@@ -479,8 +513,12 @@ const resolvers = {
     async uploadThumbnail(_, { postId, file }, { req }) {
       await ensureAdmin(req);
 
+      if (!isSafeId(postId)) throw new Error("Invalid post id");
       const { createReadStream, filename } = await file;
-      const ext = path.extname(filename);
+      const ext = path.extname(filename || "").toLowerCase();
+      if (![".jpg", ".jpeg", ".png", ".webp"].includes(ext)) {
+        throw new Error("Thumbnail must be a .jpg, .png or .webp image");
+      }
       const dest = path.join(
         __dirname,
         "../../public/thumb-images",

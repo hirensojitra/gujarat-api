@@ -2,6 +2,26 @@ const fs = require("fs");
 const path = require("path");
 const { finished } = require("stream/promises");
 
+const THUMB_DIR = path.join(__dirname, "../../uploads/thumb");
+const IMAGE_EXTS = [".jpg", ".jpeg", ".png", ".webp"];
+
+/** A post id safe to use in a file name: letters, digits, "-" and "_" only. */
+function checkPostId(postId) {
+  if (typeof postId !== "string" || !/^[A-Za-z0-9_-]{1,100}$/.test(postId)) {
+    throw new Error("Invalid post id");
+  }
+}
+
+/** True when name is a thumbnail of this post, e.g. "abc123.jpg" (never a path). */
+function isThumbOf(postId, name) {
+  return (
+    typeof name === "string" &&
+    path.basename(name) === name &&
+    IMAGE_EXTS.includes(path.extname(name).toLowerCase()) &&
+    path.basename(name, path.extname(name)) === postId
+  );
+}
+
 // Helper: ensure directory exists
 async function ensureDir(dir) {
   if (!fs.existsSync(dir)) {
@@ -11,8 +31,12 @@ async function ensureDir(dir) {
 
 // Store a single upload
 async function storeFile(postId, file) {
+  checkPostId(postId);
   const { createReadStream, filename: originalName } = await file;
-  const ext = path.extname(originalName);
+  const ext = path.extname(originalName || "").toLowerCase();
+  if (!IMAGE_EXTS.includes(ext)) {
+    throw new Error("Thumbnail must be a .jpg, .png or .webp image");
+  }
   const uniqueName = `${postId}${ext}`;
   const uploadDir = path.join(__dirname, "../../uploads/thumb");
   const filePath = path.join(uploadDir, uniqueName);
@@ -41,11 +65,12 @@ async function storeFile(postId, file) {
 module.exports = {
   // List all thumbnails for a post
   listPostThumbs: async (postId) => {
-    const dir = path.join(__dirname, "../../uploads/thumb");
+    checkPostId(postId);
+    const dir = THUMB_DIR;
     await ensureDir(dir);
     return fs
       .readdirSync(dir)
-      .filter((f) => f.startsWith(`${postId}-`))
+      .filter((f) => isThumbOf(postId, f))
       .map((f) => ({ filename: f, path: `/thumb/${f}` }));
   },
 
@@ -61,11 +86,12 @@ module.exports = {
 
   // Delete thumbnails by filename
   deletePostThumbs: async (postId, filenames) => {
-    const dir = path.join(__dirname, "../../uploads/thumb");
+    checkPostId(postId);
+    const dir = THUMB_DIR;
     const deleted = [];
     for (const name of filenames) {
       const filePath = path.join(dir, name);
-      if (fs.existsSync(filePath) && name.startsWith(`${postId}-`)) {
+      if (isThumbOf(postId, name) && fs.existsSync(filePath)) {
         fs.unlinkSync(filePath);
         deleted.push(name);
       }
@@ -76,10 +102,11 @@ module.exports = {
   // Update (replace) existing thumbnails
   bulkUpdatePostThumbs: async (postId, updates) => {
     const results = [];
+    checkPostId(postId);
     for (const { filename, file } of updates) {
-      const dir = path.join(__dirname, "../../uploads/thumb");
+      const dir = THUMB_DIR;
       const oldPath = path.join(dir, filename);
-      if (fs.existsSync(oldPath) && filename.startsWith(`${postId}-`)) {
+      if (isThumbOf(postId, filename) && fs.existsSync(oldPath)) {
         fs.unlinkSync(oldPath);
       }
       const saved = await storeFile(postId, file);

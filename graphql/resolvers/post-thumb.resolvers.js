@@ -1,51 +1,38 @@
-// graphql/resolvers/post-thumb.resolver.js
-const {
-  AuthenticationError,
-  ForbiddenError,
-} = require("apollo-server-express");
+// graphql/resolvers/post-thumb.resolvers.js
+const { AuthenticationError, ForbiddenError } = require("apollo-server-express");
 const thumbCtrl = require("../controllers/post-thumb.controller");
-// assumes you export functions:
-//   bulkUpload(postId, uploads: Upload[]),
-//   listThumbs(postId),
-//   deleteThumbs(postId, filenames: string[]),
-//   bulkUpdate(postId, updates: { filename, file }[])
+
+/** Thumbnails are changed only by a signed-in Administrator or Owner. */
+function ensureAdmin(context) {
+  if (!context.user) throw new AuthenticationError("Login required");
+  if (!["ADMINISTRATOR", "OWNER"].includes(context.user.role)) {
+    throw new ForbiddenError("Not permitted");
+  }
+}
 
 const resolvers = {
   Query: {
-    getPostThumbs: async (_parent, { postId }) => {
-      return await thumbCtrl.listThumbs(postId);
-    },
+    getPostThumbs: async (_parent, { postId }) => thumbCtrl.listPostThumbs(postId),
   },
 
   Mutation: {
     uploadPostThumbs: async (_parent, { postId, thumbnails }, context) => {
-      if (!context.user) throw new AuthenticationError("Login required");
-      if (!["ADMINISTRATOR", "OWNER", "ADMIN"].includes(context.user.role))
-        throw new ForbiddenError("Not permitted");
-      return await thumbCtrl.bulkUploadPostThumbs(postId, thumbnails);
+      ensureAdmin(context);
+      return thumbCtrl.bulkUploadPostThumbs(postId, thumbnails);
     },
 
+    // Returns the file names actually deleted.
     deletePostThumbs: async (_parent, { postId, filenames }, context) => {
-      //   if (!context.user) throw new AuthenticationError('Login required');
-      //   if (!['admin','master'].includes(context.user.role))
-      //     throw new ForbiddenError('Not permitted');
-
-      return await thumbCtrl.deleteThumbs(postId, filenames);
-      // returns array of filenames actually deleted
+      ensureAdmin(context);
+      return thumbCtrl.deletePostThumbs(postId, filenames);
     },
 
+    // updates is [{ filename, file: Upload }, …]; returns the new files.
     updatePostThumbs: async (_parent, { postId, updates }, context) => {
-      //   if (!context.user) throw new AuthenticationError('Login required');
-      //   if (!['admin','master'].includes(context.user.role))
-      //     throw new ForbiddenError('Not permitted');
-
-      // updates is [{ filename, file: Upload }, …]
-      return await thumbCtrl.bulkUpdate(postId, updates);
-      // returns array of { filename, path } for new files
+      ensureAdmin(context);
+      return thumbCtrl.bulkUpdatePostThumbs(postId, updates);
     },
   },
 };
 
-module.exports = {
-  resolvers,
-};
+module.exports = { resolvers };

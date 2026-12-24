@@ -35,6 +35,9 @@ const upload = multer({
   },
 });
 
+/** A thumbnail file name such as "abc123.jpg": no folders, image types only. */
+const THUMB_NAME = /^[A-Za-z0-9_-]{1,100}\.(jpe?g|png|webp)$/i;
+
 // Controller functions
 const imagesController = {
   // Upload new thumbnail
@@ -47,7 +50,12 @@ const imagesController = {
         }
 
         const thumbDir = path.join(__dirname, "../uploads/thumb");
-        const originalFilename = req.file.originalname;
+        // The file is named after its post, e.g. "abc123.jpg": no folders, no other types.
+        const originalFilename = String(req.file.originalname || "");
+        if (!THUMB_NAME.test(originalFilename)) {
+          fs.unlink(req.file.path, () => {});
+          return res.status(400).json({ error: "File name must be <post id>.jpg, .png or .webp" });
+        }
         const newFilePath = path.join(thumbDir, originalFilename);
 
         // Rename the uploaded file to maintain original filename
@@ -70,6 +78,9 @@ const imagesController = {
     const { quality, format, thumb, progressive } = req.query;
 
     try {
+      if (!/^[A-Za-z0-9_-]{1,100}$/.test(String(id || ""))) {
+        return res.status(404).json({ error: "Thumbnail not found" });
+      }
       const thumbDir = path.join(__dirname, "../uploads/thumb");
       // Construct the full image path
       const imagePath = path.join(thumbDir, `${id}.jpg`); // Ensure the correct file extension
@@ -141,6 +152,9 @@ const imagesController = {
     if (!req.query.filename) {
       return res.status(400).json({ error: "Filename parameter required" });
     }
+    if (!THUMB_NAME.test(String(req.query.filename))) {
+      return res.status(400).json({ error: "Invalid thumbnail file name" });
+    }
 
     const filePath = path.join(
       __dirname,
@@ -170,6 +184,10 @@ const imagesController = {
         }
         if (!req.file) {
           return res.status(400).json({ error: "No file uploaded" });
+        }
+        if (!THUMB_NAME.test(String(req.params.id))) {
+          fs.unlink(req.file.path, () => {});
+          return res.status(400).json({ error: "Invalid thumbnail file name" });
         }
 
         const thumbDir = path.join(__dirname, "../uploads/thumb");
