@@ -3,6 +3,7 @@ const bcrypt = require("bcrypt");
 const jwt = require("jsonwebtoken");
 const pool = require("../../database");
 const { signSessionToken, isTokenCurrent } = require("../controllers/session-token");
+const limiter = require("../controllers/attempt-limiter");
 
 const JWT_SECRET = process.env.JWT_SECRET;
 const TOKEN_TTL = "7d"; // change in one place
@@ -30,6 +31,9 @@ JOIN    user_emails     ue   ON ue.user_id = ui.id AND ue.is_primary = TRUE
 LEFT JOIN user_usernames uu  ON uu.user_id = ui.id AND uu.status = 'active'
 LEFT JOIN languages      lang ON ui.language_id = lang.id
 WHERE   LOWER(ue.email) = LOWER($1)
+   OR   ui.id = (SELECT user_id FROM user_usernames
+                  WHERE LOWER(username) = LOWER($1) AND status = 'active' LIMIT 1)
+ORDER BY (LOWER(ue.email) = LOWER($1)) DESC
 LIMIT 1;
 `;
 
@@ -92,12 +96,20 @@ function signToken(u, rememberMe = false) {
 /* ───────────────────────── resolvers ──────────────────────────────────── */
 const resolvers = {
   Mutation: {
+    // Sign in with an email address or an active username.
     async login(_, { input: { login_id, pass_key, rememberMe } }) {
-      const { rows, rowCount } = await pool.query(LOGIN_SQL, [login_id]);
+      const loginId = String(login_id || "").trim();
+      if (!loginId || typeof pass_key !== "string" || !pass_key) {
+        throw new Error("Invalid email or password.");
+      }
+      limiter.loginAttempt(loginId);
+      const { rows, rowCount } = await pool.query(LOGIN_SQL, [loginId]);
       if (!rowCount) throw new Error("Invalid email or password.");
       const u = rows[0];
-      const match = await bcrypt.compare(pass_key, u.pass_key);
+      // Accounts made with Google have no password until the user sets one.
+      const match = !!u.pass_key && (await bcrypt.compare(pass_key, u.pass_key));
       if (!match) throw new Error("Invalid email or password.");
+      limiter.loginSucceeded(loginId);
       return {
         token: await signToken(u, rememberMe),
         user: normaliseUser(u),

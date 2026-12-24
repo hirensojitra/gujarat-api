@@ -6,6 +6,7 @@ const pool = require("../../database");
 const { signSessionToken, verifyRequest } = require("../controllers/session-token");
 const { newCode, codeClaims, checkCode } = require("../controllers/one-time-code");
 const { passwordProblem } = require("./account.resolvers");
+const limiter = require("../controllers/attempt-limiter");
 const nodemailer = require("nodemailer");
 const TOKEN_TTL = "7d"; // change in one place
 const GET_USER_BY_ID_SQL = `
@@ -28,17 +29,6 @@ LEFT JOIN user_usernames uu  ON uu.user_id = ui.id AND uu.status = 'active'
 LEFT JOIN languages      lang ON ui.language_id = lang.id
 WHERE   ui.id = $1
 LIMIT 1;
-`;
-const RESET_PASSWORD_SQL = `
-  SELECT pass_key
-    FROM users_info
-   WHERE id = $1
-`;
-
-const UPDATE_PASSWORD_SQL = `
-  UPDATE users_info
-     SET pass_key = $1
-   WHERE id = $2
 `;
 const formatLocalDate = (date) => {
   const y = date.getFullYear();
@@ -87,6 +77,7 @@ const transporter = nodemailer.createTransport({
 
 /** Helper: generate & send OTP, return { token, expiresAt } */
 async function sendResetOtp(email, userId) {
+  limiter.codeEmail(email);
   const otp = newCode();
   // The token holds only a keyed hash of the code; the code itself goes by email.
   const token = jwt.sign({ userId, email, ...codeClaims("reset-password", userId, otp) }, JWT_SECRET, {
@@ -141,6 +132,7 @@ const resolvers = {
       }
 
       const { userId } = payload;
+      if (payload.purpose !== "reset-password") throw new Error("Invalid or expired reset OTP token.");
       // Check the new password first, so a rejected password doesn't use up the code.
       const problem = passwordProblem(new_pass_key);
       if (problem) throw new Error(problem);
@@ -153,6 +145,11 @@ const resolvers = {
             SET pass_key = $1, token_version = token_version + 1
           WHERE id = $2`,
         [newHash, userId]
+      );
+      // The code came to this address, so the address is proven.
+      await pool.query(
+        `UPDATE user_emails SET is_verified = TRUE WHERE user_id = $1 AND is_primary = TRUE`,
+        [userId]
       );
 
       // 3) fetch the user & issue a real AuthPayload
@@ -169,42 +166,7 @@ const resolvers = {
         user: userObj,
       };
     },
-    async resetPassword(_, { input: { oldPassword, newPassword } }, { req }) {
-      // 1) Authenticate the request
-      const payload = await verifyRequest(req);
-      const userId = payload.user_id;
-
-      // 2) Fetch existing hash
-      const { rows } = await pool.query(RESET_PASSWORD_SQL, [userId]);
-      if (rows.length === 0) {
-        throw new Error("User not found");
-      }
-      const currentHash = rows[0].pass_key;
-
-      // 3) Verify old password
-      const match = await bcrypt.compare(oldPassword, currentHash);
-      if (!match) {
-        throw new Error("Old password is incorrect");
-      }
-
-      // 4) Hash and save the new password
-      const newHash = await bcrypt.hash(newPassword, 10);
-      await pool.query(UPDATE_PASSWORD_SQL, [newHash, userId]);
-
-      // 5) (Optional) Re-fetch the user, re-issue a JWT
-      const { rows: updatedRows } = await pool.query(
-        `SELECT * FROM users_info WHERE id = $1`,
-        [userId]
-      );
-      const userObj = normalizeUser(updatedRows[0]);
-      const token = await signSessionToken({ user_id: userId }, "1d");
-
-      return {
-        success: true,
-        token,
-        user: userObj,
-      };
-    },
+    // Changing the password while signed in is changePassword (account.resolvers.js).
   },
 };
 

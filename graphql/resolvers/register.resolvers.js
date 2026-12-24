@@ -7,6 +7,9 @@ const pool = require("../../database");
 const { signSessionToken, verifyRequest } = require("../controllers/session-token");
 const { newCode, codeClaims, checkCode } = require("../controllers/one-time-code");
 const { passwordProblem } = require("./account.resolvers");
+const limiter = require("../controllers/attempt-limiter");
+
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const nodemailer = require("nodemailer");
 
 // Config
@@ -79,6 +82,7 @@ function signJwt(payload, expiresIn = TOKEN_TTL) {
 }
 
 async function sendOtp(email, userId) {
+  limiter.codeEmail(email);
   const otp = newCode();
   // The token holds only a keyed hash of the code; the code itself goes by email.
   const token = signJwt({ userId, email, ...codeClaims("verify-email", userId, otp) }, "15m");
@@ -106,11 +110,15 @@ async function findUserByEmail(email) {
 
 const resolvers = {
   Mutation: {
-    async register(
-      _,
-      { input: { email, pass_key, role_id = DEFAULT_ROLE_ID } }
-    ) {
-      const lowerEmail = email.toLowerCase();
+    // New accounts always get the default role: a role sent by the caller is ignored.
+    async register(_, { input: { email, pass_key } }) {
+      const role_id = DEFAULT_ROLE_ID;
+      const lowerEmail = String(email || "").trim().toLowerCase();
+      if (!EMAIL_RE.test(lowerEmail) || lowerEmail.length > 254) {
+        throw new Error("Enter a valid email address.");
+      }
+      const problem = passwordProblem(pass_key);
+      if (problem) throw new Error(problem);
       const { rowCount } = await pool.query(
         `SELECT 1 FROM user_emails WHERE LOWER(email)=LOWER($1)`,
         [lowerEmail]
@@ -198,6 +206,27 @@ const resolvers = {
 
       const lowerEmail = email.toLowerCase();
       let user = await findUserByEmail(lowerEmail);
+      if (user) {
+        // Google has just proved this address. If our account for it was never
+        // verified, its password was set by someone who never proved the address
+        // (maybe not the owner): drop that password and end its sessions, so only
+        // the real owner gets in. They set a new password next.
+        const { rows: v } = await pool.query(
+          `SELECT is_verified FROM user_emails WHERE user_id = $1 AND is_primary = TRUE`,
+          [user.id]
+        );
+        if (v.length && !v[0].is_verified) {
+          await pool.query(
+            `UPDATE user_emails SET is_verified = TRUE WHERE user_id = $1 AND is_primary = TRUE`,
+            [user.id]
+          );
+          await pool.query(
+            `UPDATE users_info SET pass_key = '', token_version = token_version + 1 WHERE id = $1`,
+            [user.id]
+          );
+          user = { ...user, pass_key: "" };
+        }
+      }
       if (!user) {
         const userId = uuidv4().replace(/-/g, "");
         // No password yet: the user sets one next. An empty password never matches at sign-in.
@@ -253,7 +282,8 @@ const resolvers = {
       const { rows, rowCount } = await pool.query(GET_USER_BY_ID_SQL, [userId]);
       if (!rowCount) throw new Error("User not found");
       return {
-        token: await signSessionToken({ user_id: userId }, TOKEN_TTL),
+        // With the role, so pages for admins and owners keep working after this.
+        token: await signSessionToken({ user_id: userId, role_id: rows[0].role_id }, TOKEN_TTL),
         user: normalizeUser(rows[0]),
       };
     },

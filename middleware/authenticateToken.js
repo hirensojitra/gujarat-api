@@ -9,7 +9,7 @@ const authenticateToken = (req, res, next) => {
         return res.status(401).json({ message: "Access denied. No token provided." });
     }
 
-    jwt.verify(token, process.env.JWT_SECRET || "3812932sjad43&*@", (err, user) => {
+    jwt.verify(token, process.env.JWT_SECRET, (err, user) => {
         if (err) {
             if (err.name === 'TokenExpiredError') {
                 return res.status(401).json({ message: "Token expired. Please login again." });

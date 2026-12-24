@@ -300,7 +300,7 @@ const authController = {
       if (passwordMatch) {
         const accessToken = jwt.sign(
           { userid: user.id },
-          process.env.JWT_SECRET || "3812932sjad43&*@", // Use environment variable for secret
+          process.env.JWT_SECRET, // Use environment variable for secret
           { expiresIn: "1y" }
         );
 
@@ -1038,7 +1038,7 @@ const authController = {
       // Generate a JWT token similar to the login endpoint
       const accessToken = jwt.sign(
         { userid: user.id },
-        process.env.JWT_SECRET || "3812932sjad43&*@", // Use environment variable for secret
+        process.env.JWT_SECRET, // Use environment variable for secret
         { expiresIn: "1y" }
       );
 
