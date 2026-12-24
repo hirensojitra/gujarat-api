@@ -11,3 +11,7 @@ CREATE TABLE IF NOT EXISTS ValueSet (
   value_data JSONB NOT NULL,
   timestamp TIMESTAMPTZ DEFAULT NOW()
 );
+
+-- Lookups filter on these columns (also created by the API on first use).
+CREATE INDEX IF NOT EXISTS keyset_img_id_idx ON KeySet (img_id);
+CREATE INDEX IF NOT EXISTS valueset_key_set_id_idx ON ValueSet (key_set_id);
