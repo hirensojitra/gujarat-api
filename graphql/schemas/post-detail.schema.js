@@ -10,6 +10,12 @@ const typeDefs = gql`
     totalPosts: Int!
   }
 
+  type PosterCategory {
+    id: ID!
+    name: String!
+    count: Int!
+  }
+
   type PostListResponse {
     posts: [PostDetails!]!
     pagination: Pagination!
@@ -394,7 +400,10 @@ const typeDefs = gql`
       info_show: Boolean
       subcategory_id: ID
       category_id: ID
+      "Also find words that sound alike, e.g. abhinandan for અભિનંદન"
+      loose: Boolean
     ): PostListResponse!
+    getPosterCategories: [PosterCategory!]!
     getPostById(id: String!): PostDetails
 
     getAllSoftDeletedPosts(

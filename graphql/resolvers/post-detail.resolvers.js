@@ -5,6 +5,7 @@ const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
 const pool = require("../../database");
+const { soundsLike } = require("../controllers/loose-search");
 const { verifyRequest, verifyRequestVerified } = require("../controllers/session-token");
 
 const JWT_SECRET = process.env.JWT_SECRET;
@@ -100,12 +101,12 @@ async function isAdmin(req) {
 }
 
 /** Build dynamic WHERE clauses for list queries */
-function buildFilters({ search, published, info_show, subcategoryId, categoryId, deleted = false }) {
+function buildFilters({ search, published, info_show, subcategoryId, categoryId, deleted = false, alsoIds = [] }) {
   // Search the title or the post code; % and _ typed by the user are matched literally.
   const term = String(search || "").trim().toLowerCase().replace(/[\\%_]/g, (c) => "\\" + c);
-  const clauses = [deleted ? "deleted = true" : "deleted = false", "(LOWER(title) LIKE $1 OR LOWER(id) LIKE $1)"];
-  const params = [`%${term}%`];
-  let idx = 2;
+  const clauses = [deleted ? "deleted = true" : "deleted = false", "(LOWER(title) LIKE $1 OR LOWER(id) LIKE $1 OR id = ANY($2))"];
+  const params = [`%${term}%`, alsoIds];
+  let idx = 3;
   if (published !== undefined) {
     clauses.push(`published = $${idx++}`);
     params.push(Boolean(published));
@@ -130,6 +131,18 @@ function buildFilters({ search, published, info_show, subcategoryId, categoryId,
     params.push(parseInt(categoryId, 10));
   }
   return { where: clauses.join(" AND "), params, nextIndex: idx };
+}
+
+/** Listed posts whose title, text or category sounds like the search. */
+async function idsLike(search) {
+  const { rows } = await pool.query(
+    `SELECT p.id, p.title, p.info, sc.name AS sub, c.name AS cat
+       FROM post_details p
+       LEFT JOIN poster_subcategories sc ON sc.id = p.subcategory_id
+       LEFT JOIN poster_categories c ON c.id = sc.category_id
+      WHERE p.deleted = false AND p.published = true`
+  );
+  return soundsLike(search, rows.map((r) => ({ id: r.id, texts: [r.title, r.info, r.sub, r.cat] })));
 }
 
 /**
@@ -203,6 +216,7 @@ const resolvers = {
         info_show,
         subcategory_id,
         category_id,
+        loose = false,
       },
       { req },
       info
@@ -224,6 +238,7 @@ const resolvers = {
         info_show,
         subcategoryId: subcategory_id,
         categoryId: category_id,
+        alsoIds: loose && search.trim() ? await idsLike(search.slice(0, 100)) : [],
       });
       const listSql = `
         SELECT ${listColumns(info)} FROM post_details
@@ -250,6 +265,20 @@ const resolvers = {
           totalPosts: total,
         },
       };
+    },
+
+    /** Categories that hold posters visitors can see, for the filter buttons. */
+    async getPosterCategories() {
+      const { rows } = await pool.query(
+        `SELECT c.id, c.name, COUNT(*)::int AS count
+           FROM post_details p
+           JOIN poster_subcategories sc ON sc.id = p.subcategory_id
+           JOIN poster_categories c ON c.id = sc.category_id
+          WHERE p.deleted = false AND p.published = true AND p.info_show = true
+          GROUP BY c.id, c.name
+          ORDER BY count DESC, c.id`
+      );
+      return rows;
     },
 
     async getPostById(_, { id }) {
