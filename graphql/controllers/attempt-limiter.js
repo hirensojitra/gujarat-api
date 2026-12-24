@@ -45,6 +45,9 @@ function takeIp(name, req, max, windowMs, message) {
 }
 
 module.exports = {
+  /** 30 shares to unknown emails per user an hour: stops testing which emails have accounts. */
+  shareLookupMiss: (userId) =>
+    take("share-miss", userId, 30, 60 * MIN, "Too many emails without an account."),
   /** 10 wrong passwords per sign-in name in 15 minutes. */
   loginAttempt: (loginId) =>
     take("login", loginId, 10, 15 * MIN, "Too many sign-in attempts for this account."),

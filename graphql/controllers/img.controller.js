@@ -3,6 +3,7 @@ const fs = require("fs");
 const fsPromises = fs.promises;
 const sharp = require("sharp");
 const pool = require("../../database");
+const limiter = require("./attempt-limiter");
 const {
   userId,
   isOwnerRole,
@@ -41,15 +42,11 @@ async function generateUniqueId(tableName, columnName) {
 
 const ensureDirectoryExists = (dir) => fsPromises.mkdir(dir, { recursive: true });
 
-/** Absolute path of a stored /uploads/... URL, or null if it points outside uploads/. */
-function fileFromUrl(imageUrl) {
-  if (!imageUrl) return null;
-  const abs = path.resolve(UPLOADS_ROOT, "." + imageUrl.replace(/^\/?uploads/, ""));
-  return abs.startsWith(UPLOADS_ROOT + path.sep) ? abs : null;
-}
+// Where an image's file is: one rule shared with the picture routes.
+const { fileOfImage, pinnedUrlSql } = require("./image-files");
 
-async function removeFile(imageUrl) {
-  const file = fileFromUrl(imageUrl);
+async function removeFile(row) {
+  const file = fileOfImage(row);
   if (file) await fsPromises.unlink(file).catch(() => {});
 }
 
@@ -152,9 +149,9 @@ const imageController = {
     await requireFolderAccess(folderId, user, "manage");
     // Delete each image's own file: images moved here may live in another
     // folder's directory, and images moved away still use this directory.
-    const { rows } = await pool.query("SELECT image_url FROM user_images WHERE folder_id = $1", [folderId]);
+    const { rows } = await pool.query("SELECT image_url, folder_id FROM user_images WHERE folder_id = $1", [folderId]);
     await pool.query("DELETE FROM folders WHERE id = $1", [folderId]); // images + shares cascade
-    for (const r of rows) await removeFile(r.image_url);
+    for (const r of rows) await removeFile(r);
     await fsPromises.rmdir(path.join(UPLOADS_ROOT, folderId)).catch(() => {}); // only if now empty
     return true;
   },
@@ -230,8 +227,12 @@ const imageController = {
       "SELECT user_id FROM user_emails WHERE LOWER(email) = LOWER($1) LIMIT 1",
       [String(email || "").trim()]
     );
-    // Same message whether or not the email exists elsewhere, kept short and plain.
-    if (!rows.length) throw new Error("No PostNew account uses that email.");
+    // Sharing has to say when no account uses the email, so misses are limited:
+    // that stops the share box being used to test which emails have accounts.
+    if (!rows.length) {
+      limiter.shareLookupMiss(userId(user));
+      throw new Error("No PostNew account uses that email.");
+    }
     const targetId = rows[0].user_id;
     if (targetId === folder.user_id) throw new Error("That user already owns this folder.");
     await pool.query(
@@ -324,9 +325,11 @@ const imageController = {
   moveImagesGraphQL: async (_, { imageIds, targetFolderId }, user) => {
     const imgs = await loadEditableImages(imageIds, user);
     await requireFolderAccess(targetFolderId, user, "edit");
-    // The file stays where it is, so every poster already using its URL keeps working.
+    // The file stays where it is, so every poster already using its link keeps
+    // working. Older URLs don't name their folder, so it is written in first.
     const { rowCount } = await pool.query(
-      "UPDATE user_images SET folder_id = $1, updated_at = NOW() WHERE id = ANY($2::varchar[])",
+      `UPDATE user_images SET image_url = ${pinnedUrlSql}, folder_id = $1, updated_at = NOW()
+        WHERE id = ANY($2::varchar[])`,
       [targetFolderId, imgs.map((i) => i.id)]
     );
     return rowCount;
@@ -335,7 +338,7 @@ const imageController = {
   deleteImagesGraphQL: async (_, { imageIds }, user) => {
     const imgs = await loadEditableImages(imageIds, user);
     await pool.query("DELETE FROM user_images WHERE id = ANY($1::varchar[])", [imgs.map((i) => i.id)]);
-    for (const img of imgs) await removeFile(img.image_url);
+    for (const img of imgs) await removeFile(img);
     return imgs.length;
   },
 
@@ -352,7 +355,7 @@ const imageController = {
   refreshImageGraphQL: async (_, { imageId, folderId, image }, user) => {
     const [img] = await loadEditableImages([imageId], user);
     if (img.folder_id !== folderId) throw new Error("Image not found");
-    const target = fileFromUrl(img.image_url);
+    const target = fileOfImage(img);
     if (!target) throw new Error("Image file path is invalid.");
     await ensureDirectoryExists(path.dirname(target));
 

@@ -76,14 +76,8 @@ async function generateUniqueId(tableName) {
   }
 }
 
-/** The image's file on disk, or null if its URL points outside uploads/. */
-function fileOf(row) {
-  const name = path.basename(String(row.image_url || ""));
-  if (!name || !ID_PATTERN.test(String(row.folder_id))) return null;
-  // Older rows store /uploads/<file>; newer ones /uploads/<folder>/<file>. Both live in uploads/<folder>/.
-  const abs = path.resolve(UPLOADS_ROOT, String(row.folder_id), name);
-  return abs.startsWith(UPLOADS_ROOT + path.sep) ? abs : null;
-}
+// The image's file on disk (shared rule with the Image Manager), or null.
+const { fileOfImage: fileOf } = require("../graphql/controllers/image-files");
 
 /** Confirm the uploaded bytes are a real JPEG/PNG/WebP/GIF; returns its file extension. */
 async function imageExtension(buffer) {
