@@ -11,6 +11,7 @@ const { newCode, codeClaims, checkCode } = require("../controllers/one-time-code
 const { passwordProblem } = require("./account.resolvers");
 const limiter = require("../controllers/attempt-limiter");
 const nodemailer = require("nodemailer");
+const crypto = require("crypto");
 const TOKEN_TTL = "7d"; // change in one place
 const GET_USER_BY_ID_SQL = `
 SELECT
@@ -99,6 +100,21 @@ async function sendResetOtp(email, userId, req) {
   return { token, expiresAt };
 }
 
+/** Same answer, limits and roughly the same delay as sendResetOtp, but no email. */
+async function decoyResetOtp(email, req) {
+  limiter.codeEmailFromIp(req);
+  limiter.codeEmail(email);
+  const fakeUserId = crypto.randomUUID();
+  const token = jwt.sign(
+    { userId: fakeUserId, email, ...codeClaims("reset-password", fakeUserId, newCode()) },
+    JWT_SECRET,
+    { expiresIn: "15m" }
+  );
+  const expiresAt = new Date(Date.now() + 15 * 60 * 1000).toISOString();
+  await new Promise((resolve) => setTimeout(resolve, 400 + crypto.randomInt(800)));
+  return { reset_otp_token: token, otp_expires_at: expiresAt };
+}
+
 const resolvers = {
   Mutation: {
     // ─── Step 1: requestPasswordReset ────────────────────────
@@ -111,7 +127,10 @@ const resolvers = {
         [email]
       );
       if (!rowCount) {
-        throw new Error("No user found with that email address.");
+        // Answer as if the email had an account, so this can't be used to
+        // find out which emails are registered. The token is for a random
+        // user id with a code nobody received: every guess is a wrong code.
+        return decoyResetOtp(email, req);
       }
       const userId = rows[0].user_id;
 

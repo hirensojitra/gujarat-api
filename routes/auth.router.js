@@ -4,7 +4,6 @@ const router = express.Router();
 const authController = require("../controller/auth.controller");
 
 // Profile photos, used by the app's header and My Account pages.
-router.get('/profile-image/:username', authController.getProfileImage);
 router.get('/avatar/:id', authController.getImage);
 
 // The older sign-up, sign-in, password reset and user admin routes here used a

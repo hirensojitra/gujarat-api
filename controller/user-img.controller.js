@@ -1,9 +1,28 @@
+// REST routes behind the older "User Images" page (/user-img).
+//
+// Same rules as the Image Manager (graphql/controllers/folder-access.js):
+// the user always comes from the session (req.user, set by requireUser),
+// never from a user id the browser sends. Folder owners and role OWNER
+// manage a folder; a share gives 'view' or 'edit'; anyone else is told the
+// folder doesn't exist.
+//
+// GET /uploads/:imageId stays public: posters show these pictures.
 const path = require("path");
 const fs = require("fs");
-const fsPromises = require("fs").promises;
+const fsPromises = fs.promises;
+const crypto = require("crypto");
 const pool = require("../database/index");
 const multer = require("multer");
 const sharp = require("sharp");
+const { userId, isViewerRole, requireFolderAccess } = require("../graphql/controllers/folder-access");
+
+const UPLOADS_ROOT = path.resolve(__dirname, "../uploads");
+const MAX_UPLOAD_BYTES = 10 * 1024 * 1024; // 10 MB, as in the Image Manager
+// Checked from the file content, not its name. SVG is refused: it can carry scripts.
+const ALLOWED_FORMATS = { jpeg: ".jpg", png: ".png", webp: ".webp", gif: ".gif" };
+const MAX_NAME_LENGTH = 120;
+const ID_PATTERN = /^[A-Za-z0-9]{1,32}$/;
+
 const MIME_TYPES = {
   jpeg: "image/jpeg",
   jpg: "image/jpeg",
@@ -12,414 +31,340 @@ const MIME_TYPES = {
   gif: "image/gif",
   bmp: "image/bmp",
 };
-const WATERMARK_PATH = path.join(__dirname, "../assets/watermark.svg");
-
 const VALID_FORMATS = Object.keys(MIME_TYPES);
-function sanitizeTableName(folderName) {
-  return folderName.replace(/[\s-]/g, "_").toLowerCase(); // Replace spaces and hyphens with underscores
-}
-// Set up storage engine for Multer
-const storage = multer.diskStorage({
-  destination: function (req, file, cb) {
-    const folderId = req.params.folderId;
-    const uploadPath = path.join(__dirname, `../uploads/${folderId}`);
 
-    // Ensure the directory exists
-    if (!fs.existsSync(uploadPath)) {
-      fs.mkdirSync(uploadPath, { recursive: true });
-    }
-    cb(null, uploadPath);
-  },
-  filename: function (req, file, cb) {
-    cb(null, Date.now() + path.extname(file.originalname)); // Timestamped filename
-  },
+// Sorting comes from the browser, so only these exact columns and directions.
+const FOLDER_SORT = { created_at: "created_at", name: "name", updated_at: "updated_at" };
+const direction = (order) => (String(order).toLowerCase() === "desc" ? "DESC" : "ASC");
+
+// The upload is held in memory (at most 10 MB) until the folder is checked.
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: MAX_UPLOAD_BYTES, files: 1 },
 });
 
-// Initialize multer for file uploads
-const upload = multer({ storage: storage });
-function generateAlphanumericId(length = 5) {
-  const characters =
-    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-  let result = "";
-  for (let i = 0; i < length; i++) {
-    result += characters.charAt(Math.floor(Math.random() * characters.length));
-  }
-  return result;
+function receiveFile(req, res, next) {
+  upload.single("image")(req, res, (err) => {
+    if (err instanceof multer.MulterError && err.code === "LIMIT_FILE_SIZE") {
+      return res.status(413).json({ error: "Image is larger than 10 MB." });
+    }
+    if (err) return res.status(400).json({ error: "The image could not be read." });
+    next();
+  });
 }
 
-// Recursively generate and verify a unique alphanumeric ID for both folders and images
-async function generateUniqueId(tableName, columnName) {
-  const newId = generateAlphanumericId();
+const page = (value, fallback, max) => {
+  const n = parseInt(value, 10);
+  return Number.isFinite(n) && n > 0 ? Math.min(n, max) : fallback;
+};
 
-  // Query the table to check if the ID already exists
-  const result = await pool.query(
-    `SELECT ${columnName} FROM ${tableName} WHERE ${columnName} = $1`,
-    [newId]
-  );
-
-  // If the ID already exists, generate a new one recursively
-  if (result.rows.length > 0) {
-    return generateUniqueId(tableName, columnName); // Recursive call
-  }
-
-  return newId; // Unique ID found
+function cleanName(name) {
+  const trimmed = String(name ?? "").replace(/\s+/g, " ").trim();
+  if (!trimmed) return { error: "Folder name is required." };
+  if (trimmed.length > MAX_NAME_LENGTH) return { error: `Folder name must be ${MAX_NAME_LENGTH} characters or fewer.` };
+  return { name: trimmed };
 }
-const imgController = {
-  // Controller: Create a new folder and its associated table in the database
+
+async function generateUniqueId(tableName) {
+  // tableName is a fixed string from this file, never user input.
+  for (;;) {
+    const id = Array.from(crypto.randomBytes(5), (b) =>
+      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"[b % 62]
+    ).join("");
+    const { rows } = await pool.query(`SELECT 1 FROM ${tableName} WHERE id = $1`, [id]);
+    if (!rows.length) return id;
+  }
+}
+
+/** The image's file on disk, or null if its URL points outside uploads/. */
+function fileOf(row) {
+  const name = path.basename(String(row.image_url || ""));
+  if (!name || !ID_PATTERN.test(String(row.folder_id))) return null;
+  // Older rows store /uploads/<file>; newer ones /uploads/<folder>/<file>. Both live in uploads/<folder>/.
+  const abs = path.resolve(UPLOADS_ROOT, String(row.folder_id), name);
+  return abs.startsWith(UPLOADS_ROOT + path.sep) ? abs : null;
+}
+
+/** Confirm the uploaded bytes are a real JPEG/PNG/WebP/GIF; returns its file extension. */
+async function imageExtension(buffer) {
+  let format = null;
+  try {
+    format = (await sharp(buffer).metadata()).format;
+  } catch {
+    format = null;
+  }
+  return ALLOWED_FORMATS[format] || null;
+}
+
+/** Answer with the folder-access error: 404 for a folder you can't see, 403 for too little access. */
+function accessError(res, err) {
+  const msg = err && err.message ? err.message : "Folder not found.";
+  if (/not found/i.test(msg)) return res.status(404).json({ error: "Folder not found." });
+  if (/permission/i.test(msg)) return res.status(403).json({ error: msg });
+  console.error("user-img:", err);
+  return res.status(500).json({ error: "Something went wrong." });
+}
+
+async function folderFor(req, res, needed) {
+  const { folderId } = req.params;
+  if (!ID_PATTERN.test(String(folderId))) {
+    res.status(404).json({ error: "Folder not found." });
+    return null;
+  }
+  try {
+    return await requireFolderAccess(folderId, req.user, needed);
+  } catch (err) {
+    accessError(res, err);
+    return null;
+  }
+}
+
+const userImgController = {
   createFolder: async (req, res) => {
-    const { folderName, userid } = req.body;
+    if (isViewerRole(req.user)) return res.status(403).json({ error: "Viewers can't create folders." });
+    const { name, error } = cleanName(req.body?.folderName);
+    if (error) return res.status(400).json({ error });
     try {
-      // Generate a unique alphanumeric folder ID
-      const uniqueFolderId = await generateUniqueId("folders", "id");
-
-      // Insert folder into the folders table with the user ID and return the created_at timestamp
-      const folderInsert = await pool.query(
+      const folderId = await generateUniqueId("folders");
+      const { rows } = await pool.query(
         "INSERT INTO folders (id, name, user_id) VALUES ($1, $2, $3) RETURNING created_at",
-        [uniqueFolderId, folderName, userid]
+        [folderId, name, userId(req.user)]
       );
-      const folderPath = path.join(__dirname, `../uploads/${uniqueFolderId}`);
-
-      // Create the folder in the file system
-      if (!fs.existsSync(folderPath)) {
-        fs.mkdirSync(folderPath, { recursive: true });
-      }
-      const createdAt = folderInsert.rows[0].created_at;
-      // Return the newly created folder's details, including created_at timestamp
-      res.status(201).json({
-        message: "Folder created",
-        folderId: uniqueFolderId,
-        createdAt,
-      });
-    } catch (error) {
-      console.error(error);
+      await fsPromises.mkdir(path.join(UPLOADS_ROOT, folderId), { recursive: true });
+      res.status(201).json({ message: "Folder created", folderId, createdAt: rows[0].created_at });
+    } catch (err) {
+      console.error("Error creating folder:", err);
       res.status(500).json({ error: "Error creating folder" });
     }
   },
-  // Controller: Upload an image to a folder
-  uploadImage: [
-    (req, res, next) => {
-      upload.single("image")(req, res, function (err) {
-        if (err instanceof multer.MulterError) {
-          return res
-            .status(500)
-            .json({ error: "Multer error occurred while uploading." });
-        } else if (err) {
-          return res
-            .status(500)
-            .json({ error: "An error occurred while uploading the file." });
-        }
-        next();
-      });
-    },
-    async (req, res) => {
-      const { userid, folderId } = req.body;
-      const { filename } = req.file;
-      console.log(req.body);
-      try {
-        const imageId = await generateUniqueId("user_images", "id");
-        const imageUrl = `/uploads/${filename}`; // Store the relative path to the image
-        await pool.query(
-          "INSERT INTO user_images (id, folder_id, image_url) VALUES ($1, $2, $3)",
-          [imageId, folderId, imageUrl]
-        );
 
-        // Step 3: Return success response with image details
-        res.status(201).json({
-          message: "Image uploaded successfully",
-          imageId,
-          imageUrl,
-        });
-      } catch (error) {
-        console.error(error);
+  // The signed-in user's own folders.
+  getFolders: async (req, res) => {
+    const limit = page(req.query.limit, 10, 100);
+    const offset = (page(req.query.page, 1, 100000) - 1) * limit;
+    const sortBy = FOLDER_SORT[req.query.sortBy] || "created_at";
+    const search = String(req.query.search || "").slice(0, MAX_NAME_LENGTH);
+    try {
+      const { rows } = await pool.query(
+        `SELECT * FROM folders
+          WHERE user_id = $1 AND name ILIKE $2
+          ORDER BY ${sortBy} ${direction(req.query.order)}
+          LIMIT $3 OFFSET $4`,
+        [userId(req.user), `%${search}%`, limit, offset]
+      );
+      res.status(200).json({ folders: rows });
+    } catch (err) {
+      console.error("Error fetching folders:", err);
+      res.status(500).json({ error: "Error fetching folders" });
+    }
+  },
+
+  getTotalFolderCount: async (req, res) => {
+    const search = String(req.query.search || "").slice(0, MAX_NAME_LENGTH);
+    try {
+      const { rows } = await pool.query(
+        "SELECT COUNT(*)::int AS count FROM folders WHERE user_id = $1 AND name ILIKE $2",
+        [userId(req.user), `%${search}%`]
+      );
+      res.json({ count: rows[0].count });
+    } catch (err) {
+      console.error("Error fetching total folder count:", err);
+      res.status(500).json({ error: "Internal Server Error" });
+    }
+  },
+
+  getImagesInFolder: async (req, res) => {
+    const folder = await folderFor(req, res, "view");
+    if (!folder) return;
+    const limit = page(req.query.limit, 10, 100);
+    const offset = (page(req.query.page, 1, 100000) - 1) * limit;
+    const search = String(req.query.search || "").slice(0, MAX_NAME_LENGTH);
+    try {
+      const { rows } = await pool.query(
+        `SELECT * FROM user_images
+          WHERE folder_id = $1 AND image_url ILIKE $2
+          ORDER BY image_url ${direction(req.query.sort)}
+          LIMIT $3 OFFSET $4`,
+        [folder.id, `%${search}%`, limit, offset]
+      );
+      res.status(200).json({ images: rows });
+    } catch (err) {
+      console.error("Error fetching images:", err);
+      res.status(500).json({ error: "Error fetching images" });
+    }
+  },
+
+  getTotalImageCountInFolder: async (req, res) => {
+    const folder = await folderFor(req, res, "view");
+    if (!folder) return;
+    const search = String(req.query.search || "").slice(0, MAX_NAME_LENGTH);
+    try {
+      const { rows } = await pool.query(
+        "SELECT COUNT(*)::int AS count FROM user_images WHERE folder_id = $1 AND image_url ILIKE $2",
+        [folder.id, `%${search}%`]
+      );
+      res.status(200).json({ totalCount: rows[0].count });
+    } catch (err) {
+      console.error("Error fetching image count:", err);
+      res.status(500).json({ error: "Error fetching image count" });
+    }
+  },
+
+  uploadImage: [
+    receiveFile,
+    async (req, res) => {
+      const folder = await folderFor(req, res, "edit");
+      if (!folder) return;
+      if (!req.file) return res.status(400).json({ error: "Choose an image to upload." });
+      const ext = await imageExtension(req.file.buffer);
+      if (!ext) return res.status(400).json({ error: "Only JPG, PNG, WebP and GIF images are allowed." });
+      try {
+        const dir = path.join(UPLOADS_ROOT, folder.id);
+        await fsPromises.mkdir(dir, { recursive: true });
+        const fileName = `${crypto.randomBytes(6).toString("hex")}${ext}`;
+        await fsPromises.writeFile(path.join(dir, fileName), req.file.buffer);
+        const imageId = await generateUniqueId("user_images");
+        const imageUrl = `/uploads/${folder.id}/${fileName}`;
+        const name =
+          path.basename(String(req.file.originalname || "image"), path.extname(String(req.file.originalname || "")))
+            .slice(0, MAX_NAME_LENGTH) || "image";
+        await pool.query(
+          "INSERT INTO user_images (id, folder_id, image_url, name, uploaded_by) VALUES ($1, $2, $3, $4, $5)",
+          [imageId, folder.id, imageUrl, name, userId(req.user)]
+        );
+        res.status(201).json({ message: "Image uploaded successfully", imageId, imageUrl });
+      } catch (err) {
+        console.error("Error uploading image:", err);
         res.status(500).json({ error: "Error uploading image" });
       }
     },
   ],
-  // Controller: Get all folders (with pagination, searching, sorting)
-  getFolders: async (req, res) => {
-    const {
-      page = 1,
-      limit = 10,
-      search = "",
-      sortBy = "created_at",
-      order = "asc",
-      userid,
-    } = req.query;
-    const offset = (page - 1) * limit;
-    try {
-      // Fetch user-specific folders with pagination, searching, and sorting
-      const query = `
-                SELECT * FROM folders
-                WHERE user_id = $1 AND name ILIKE $2
-                ORDER BY ${sortBy} ${order}
-                LIMIT $3 OFFSET $4
-            `;
-      const result = await pool.query(query, [
-        userid,
-        `%${search}%`,
-        parseInt(limit),
-        offset,
-      ]);
-      res.status(200).json({ folders: result.rows });
-    } catch (error) {
-      console.error("Error fetching folders:", error);
-      res
-        .status(500)
-        .json({ error: "Error fetching folders", details: error.message });
-    }
-  },
-  getTotalFolderCount: async (req, res) => {
-    const userid = req.query.userid || req.query.userid; // Accept userid from body or query parameters
-    const search = req.query.search || ""; // Search query, default to an empty string if not provided
 
-    if (!userid) {
-      return res.status(400).json({ error: "User ID is required" }); // Respond with an error if userid is not provided
-    }
-
-    try {
-      // Query to count the folders owned by the user
-      const query = `
-                SELECT COUNT(*) as count
-                FROM folders
-                WHERE user_id = $1 AND name ILIKE $2
-            `;
-
-      const result = await pool.query(query, [userid, `%${search}%`]);
-      const count = parseInt(result.rows[0].count, 10); // Parse the count as an integer
-
-      res.json({ count }); // Return the folder count in the response
-    } catch (error) {
-      console.error("Error fetching total folder count:", error);
-      res.status(500).json({ error: "Internal Server Error" });
-    }
-  },
-  getImagesInFolder: async (req, res) => {
-    const { folderId } = req.params;
-    const {
-      page = 1,
-      limit = 10,
-      search = "",
-      sort = "asc",
-      userid,
-    } = req.query; // Get userid from query
-    const offset = (page - 1) * limit;
-    try {
-      // Ensure userid is provided
-      if (!userid) {
-        return res.status(400).json({ error: "User ID is required" });
-      }
-
-      // Fetch the folder by folderId and check if it belongs to the current user
-
-      const folderResult = await pool.query(
-        "SELECT * FROM folders WHERE id = $1 AND user_id = $2",
-        [folderId, userid]
-      );
-
-      if (folderResult.rows.length === 0) {
-        return res
-          .status(404)
-          .json({ error: "Folder not found or not owned by user" });
-      }
-
-      // Fetch images within the user's folder
-      const query = `
-                SELECT * FROM user_images
-                WHERE folder_id = $1 AND image_url ILIKE $2
-                ORDER BY image_url ${sort}
-                LIMIT $3 OFFSET $4
-            `;
-      const result = await pool.query(query, [
-        folderId,
-        `%${search}%`,
-        limit,
-        offset,
-      ]);
-
-      res.status(200).json({ images: result.rows });
-    } catch (error) {
-      console.error(error);
-      res.status(500).json({ error: "Error fetching images" });
-    }
-  },
-  getTotalImageCountInFolder: async (req, res) => {
-    const { folderId } = req.params;
-    const { search = "" } = req.query;
-    try {
-      const query = `
-                SELECT COUNT(*) as count FROM user_images
-                WHERE folder_id = $1 AND image_url ILIKE $2
-            `;
-      const result = await pool.query(query, [folderId, `%${search}%`]);
-      const totalCount = parseInt(result.rows[0].count, 10);
-      res.status(200).json({ totalCount });
-    } catch (error) {
-      console.error(error);
-      res.status(500).json({ error: "Error fetching image count" });
-    }
-  },
-  // Controller: Delete an image
   deleteImage: async (req, res) => {
-    const { folderId, imageId } = req.params;
-
+    const folder = await folderFor(req, res, "edit");
+    if (!folder) return;
     try {
-      // Fetch the image URL from the database
-      const imageResult = await pool.query(
-        `SELECT image_url FROM user_images WHERE id = $1 AND folder_id = $2`,
-        [imageId, folderId]
+      const { rows } = await pool.query(
+        "DELETE FROM user_images WHERE id = $1 AND folder_id = $2 RETURNING image_url, folder_id",
+        [String(req.params.imageId), folder.id]
       );
-
-      // Check if the image exists
-      if (imageResult.rows.length === 0) {
-        return res
-          .status(404)
-          .json({ error: "Image not found or does not belong to this folder" });
-      }
-
-      const imageUrl = imageResult.rows[0].image_url;
-      const imagePath = path.join(
-        __dirname,
-        "../uploads",
-        folderId,
-        path.basename(imageUrl)
-      );
-
-      console.log("Attempting to delete:", imagePath); // Log the path to be deleted
-
-      // Check if the file exists in the filesystem
-      if (fs.existsSync(imagePath)) {
-        await fsPromises.rm(imagePath, { recursive: true, force: true });
-        console.log("File deleted successfully"); // Log success message
-
-        // Only delete the image record from the database after successful file deletion
-        await pool.query(`DELETE FROM user_images WHERE id = $1`, [imageId]);
-
-        // Respond with a success message
-        res.status(200).json({ message: "Image deleted successfully" });
-      } else {
-        console.error("File does not exist:", imagePath); // Log if the file does not exist
-        return res
-          .status(404)
-          .json({ error: "Image file not found in the filesystem" });
-      }
-    } catch (error) {
-      console.error("Error deleting image:", error); // Log the error
+      if (!rows.length) return res.status(404).json({ error: "Image not found in this folder" });
+      const file = fileOf(rows[0]);
+      if (file) await fsPromises.unlink(file).catch(() => {});
+      res.status(200).json({ message: "Image deleted successfully" });
+    } catch (err) {
+      console.error("Error deleting image:", err);
       res.status(500).json({ error: "Error deleting image" });
     }
   },
 
-  getImageData: async (req, res) => {
-    const { imageId } = req.params;
-    const { quality, format, thumb } = req.query;
-
+  renameFolder: async (req, res) => {
+    const folder = await folderFor(req, res, "manage");
+    if (!folder) return;
+    const { name, error } = cleanName(req.body?.folderName);
+    if (error) return res.status(400).json({ error });
     try {
-      const result = await pool.query(
-        "SELECT image_url, folder_id FROM user_images WHERE id = $1",
-        [imageId]
-      );
+      await pool.query("UPDATE folders SET name = $1 WHERE id = $2", [name, folder.id]);
+      res.status(200).json({ message: "Folder renamed successfully" });
+    } catch (err) {
+      console.error("Error renaming folder:", err);
+      res.status(500).json({ error: "Error renaming folder" });
+    }
+  },
 
-      if (result.rows.length === 0) {
-        return res.status(404).json({ error: "Image not found in database" });
+  deleteFolder: async (req, res) => {
+    const folder = await folderFor(req, res, "manage");
+    if (!folder) return;
+    try {
+      const { rows } = await pool.query("SELECT image_url, folder_id FROM user_images WHERE folder_id = $1", [folder.id]);
+      await pool.query("DELETE FROM folders WHERE id = $1", [folder.id]); // images and shares go with it
+      for (const row of rows) {
+        const file = fileOf(row);
+        if (file) await fsPromises.unlink(file).catch(() => {});
       }
+      await fsPromises.rmdir(path.join(UPLOADS_ROOT, folder.id)).catch(() => {}); // only if now empty
+      res.status(200).json({ message: "Folder deleted successfully" });
+    } catch (err) {
+      console.error("Error deleting folder:", err);
+      res.status(500).json({ error: "Error deleting folder" });
+    }
+  },
 
-      const imageUrl = result.rows[0].image_url;
-      const folderid = result.rows[0].folder_id;
-      const imagePath = path.join(
-        __dirname,
-        "../uploads",
-        folderid,
-        path.basename(imageUrl)
-      );
+  // Replace an image's picture in place, under the same URL, so posters using it pick it up.
+  refreshImage: [
+    receiveFile,
+    async (req, res) => {
+      const folder = await folderFor(req, res, "edit");
+      if (!folder) return;
+      if (!req.file) return res.status(400).json({ error: "Choose an image to upload." });
+      try {
+        const { rows } = await pool.query(
+          "SELECT image_url, folder_id FROM user_images WHERE id = $1 AND folder_id = $2",
+          [String(req.params.imageId), folder.id]
+        );
+        if (!rows.length) return res.status(404).json({ error: "Image not found" });
+        const target = fileOf(rows[0]);
+        if (!target) return res.status(400).json({ error: "Image file path is invalid." });
+        const ext = await imageExtension(req.file.buffer);
+        if (!ext) return res.status(400).json({ error: "Only JPG, PNG, WebP and GIF images are allowed." });
+        const current = path.extname(target).toLowerCase().replace(".jpeg", ".jpg");
+        if (current !== ext) {
+          return res.status(400).json({ error: `Replace with the same type of image (${current.slice(1).toUpperCase()}).` });
+        }
+        await fsPromises.mkdir(path.dirname(target), { recursive: true });
+        await fsPromises.writeFile(`${target}.upload`, req.file.buffer);
+        await fsPromises.rename(`${target}.upload`, target);
+        res.status(200).json({ message: "Image replaced successfully", imageUrl: rows[0].image_url });
+      } catch (err) {
+        console.error("Error in refreshImage:", err);
+        res.status(500).json({ error: "Error replacing image" });
+      }
+    },
+  ],
 
-      if (!fs.existsSync(imagePath)) {
+  // Public: posters and pages show these pictures by id.
+  getImageData: async (req, res) => {
+    const { quality, format, thumb } = req.query;
+    try {
+      const { rows } = await pool.query("SELECT image_url, folder_id FROM user_images WHERE id = $1", [
+        String(req.params.imageId),
+      ]);
+      if (!rows.length) return res.status(404).json({ error: "Image not found in database" });
+      const imagePath = fileOf(rows[0]);
+      if (!imagePath || !fs.existsSync(imagePath)) {
         return res.status(404).json({ error: "Image file not found on disk" });
       }
 
       let image = sharp(imagePath);
-      const originalMeta = await sharp(imagePath).metadata();
-      const imgWidth = originalMeta.width || 1000;
-      const imgHeight = originalMeta.height || 1000;
-
-      const referer = req.get("Referer") || req.get("Origin") || "";
-      const isFromMainSite = referer.includes("https://www.postnew.in");
-      if (!isFromMainSite && false) {
-        
-
-        const fontSize = Math.round(Math.min(imgWidth, imgHeight) * 0.03); // 3% of smallest side
-        const text = "www.postnew.in";
-
-        // Create repeating pattern SVG
-        const patternSize = fontSize * 12; // spacing between repeats
-        const svg = `
-        <svg width="${imgWidth}" height="${imgHeight}">
-            <defs>
-            <pattern id="watermark" width="${patternSize}" height="${patternSize}" patternUnits="userSpaceOnUse" patternTransform="rotate(-30)">
-                <text x="0" y="${fontSize}"
-                    font-size="${fontSize}"
-                    font-family="Arial"
-                    font-weight="bold"
-                    fill="rgba(255,255,255,0.25)"
-                    stroke="rgba(0,0,0,0.3)"
-                    stroke-width="1">
-                ${text}
-                </text>
-            </pattern>
-            </defs>
-            <rect width="100%" height="100%" fill="url(#watermark)" />
-        </svg>
-        `;
-
-        const watermarkBuffer = Buffer.from(svg);
-
-        image = image.composite([
-          {
-            input: watermarkBuffer,
-            blend: "over",
-          },
-        ]);
-      }
-
       const metadata = await image.metadata();
-      let originalformat = path.basename(imagePath).split(".").pop();
-      let outputFormat = (format || originalformat || "jpeg").toLowerCase();
+      const originalFormat = path.extname(imagePath).slice(1);
+      let outputFormat = String(format || originalFormat || "jpeg").toLowerCase();
+      if (!VALID_FORMATS.includes(outputFormat)) outputFormat = "jpeg";
 
-      if (!VALID_FORMATS.includes(outputFormat)) {
-        outputFormat = "jpeg";
-      }
+      const parsedQuality = parseInt(quality, 10);
+      const hasQuality = !isNaN(parsedQuality) && parsedQuality > 0 && parsedQuality <= 100;
 
-      const parsedQuality = parseInt(quality);
-      const hasQuality =
-        !isNaN(parsedQuality) && parsedQuality > 0 && parsedQuality <= 100;
-
-      // Thumbnail options
       if (typeof thumb === "string") {
         const thumbType = thumb.toLowerCase();
-        if (thumbType === "small") {
-          image = image.resize({ width: 100 });
-        } else if (thumbType === "medium") {
-          image = image.resize({ width: 300 });
-        } else if (thumbType === "large") {
-          image = image.resize({ width: 600 });
+        const widths = { small: 100, medium: 300, large: 600 };
+        if (widths[thumbType]) {
+          image = image.resize({ width: widths[thumbType] });
         } else if (thumbType.startsWith("custom:")) {
-          const sizeMatch = thumbType.match(/custom:(\d+)x(\d+)/);
-          if (sizeMatch) {
-            const width = parseInt(sizeMatch[1], 10);
-            const height = parseInt(sizeMatch[2], 10);
-            if (width > 0 && height > 0) {
-              image = image.resize(width, height);
-            }
+          const m = thumbType.match(/^custom:(\d{1,4})x(\d{1,4})$/);
+          if (m) {
+            const width = parseInt(m[1], 10);
+            const height = parseInt(m[2], 10);
+            if (width > 0 && height > 0) image = image.resize(width, height);
           }
         }
-      } else {
-        if (outputFormat === "png" && hasQuality) {
-          const scale = parsedQuality / 100;
-          const resizedWidth = Math.round((metadata.width || 1000) * scale);
-          const resizedHeight = Math.round((metadata.height || 1000) * scale);
-          image = image.resize(resizedWidth, resizedHeight);
-        }
+      } else if (outputFormat === "png" && hasQuality) {
+        const scale = parsedQuality / 100;
+        image = image.resize(
+          Math.max(1, Math.round((metadata.width || 1000) * scale)),
+          Math.max(1, Math.round((metadata.height || 1000) * scale))
+        );
       }
 
-      // Format-specific compression
       switch (outputFormat) {
         case "jpeg":
         case "jpg":
@@ -435,167 +380,18 @@ const imgController = {
           image = image.gif();
           break;
         case "bmp":
-          image = image.bmp();
+          image = image.jpeg({ quality: 80 }); // sharp can't write BMP
+          outputFormat = "jpeg";
           break;
       }
 
       res.set("Content-Type", MIME_TYPES[outputFormat]);
       image.pipe(res);
-    } catch (error) {
-      console.error("Error processing image:", error);
+    } catch (err) {
+      console.error("Error processing image:", err);
       res.status(500).json({ error: "Failed to process image" });
     }
   },
-  // Controller: Rename an existing folder
-  renameFolder: async (req, res) => {
-    const { folderId } = req.params;
-    const { folderName } = req.body;
-    const { userid } = req.user;
-
-    try {
-      // Fetch the folder details from the database
-      const folderResult = await pool.query(
-        "SELECT * FROM folders WHERE id = $1",
-        [folderId]
-      );
-
-      if (folderResult.rows.length === 0) {
-        return res.status(404).json({ error: "Folder not found" });
-      }
-
-      const folder = folderResult.rows[0];
-
-      // Check if the folder belongs to the user
-      if (folder.user_id !== userid) {
-        return res
-          .status(403)
-          .json({ error: "You do not have permission to rename this folder" });
-      }
-      await pool.query("UPDATE folders SET name = $1 WHERE id = $2", [
-        folderName,
-        folderId,
-      ]);
-      return res.status(200).json({ message: "Folder renamed successfully" });
-    } catch (error) {
-      console.error(error);
-      res.status(500).json({ error: "Error renaming folder" });
-    }
-  },
-  deleteFolder: async (req, res) => {
-    const { folderId } = req.params; // Extract the folder ID from the request parameters
-
-    try {
-      // Fetch the folder from the database to check ownership
-      const folderResult = await pool.query(
-        "SELECT * FROM folders WHERE id = $1",
-        [folderId]
-      );
-
-      if (folderResult.rows.length === 0) {
-        return res
-          .status(404)
-          .json({ error: "Folder not found or access denied" });
-      }
-
-      // Assuming the user_id is stored in the folder's database record
-      const folder = folderResult.rows[0];
-      const folderPath = path.join(__dirname, `../uploads/${folderId}`);
-
-      // Check if the folder exists and delete its contents
-      if (fs.existsSync(folderPath)) {
-        await fsPromises.rm(folderPath, { recursive: true, force: true });
-      }
-
-      // Remove the folder entry from the database
-      await pool.query("DELETE FROM folders WHERE id = $1", [folderId]);
-
-      // Send a success response
-      res.status(200).json({ message: "Folder deleted successfully" });
-    } catch (error) {
-      console.error("Error deleting folder:", error);
-      res.status(500).json({ error: "Error deleting folder" });
-    }
-  },
-  refreshImage: [
-    // Middleware to handle file upload
-    (req, res, next) => {
-      upload.single("image")(req, res, (err) => {
-        if (err instanceof multer.MulterError) {
-          return res
-            .status(500)
-            .json({ error: "Multer error occurred while uploading." });
-        } else if (err) {
-          return res
-            .status(500)
-            .json({ error: "An error occurred while uploading the file." });
-        }
-        next();
-      });
-    },
-    // Main function to refresh the image
-    async (req, res) => {
-      const { folderId, imageId } = req.params;
-      const userid = req.body.userid; // Assuming userid is sent in the request body
-
-      try {
-        // Check if the folder belongs to the user
-        const folderResult = await pool.query(
-          "SELECT * FROM folders WHERE id = $1 AND user_id = $2",
-          [folderId, userid]
-        );
-        if (folderResult.rows.length === 0) {
-          return res.status(404).json({
-            error:
-              "Folder not found or you do not have permission to access it.",
-          });
-        }
-
-        const folderName = folderResult.rows[0].name;
-        const sanitizedFolderName = sanitizeTableName(folderName);
-
-        // Get the current image information from the database
-        const imageResult = await pool.query(
-          `SELECT image_url FROM ${sanitizedFolderName}_images WHERE id = $1`,
-          [imageId]
-        );
-        if (imageResult.rows.length === 0) {
-          return res.status(404).json({ error: "Image not found" });
-        }
-
-        const oldImageUrl = imageResult.rows[0].image_url;
-        const oldImagePath = path.join(
-          __dirname,
-          `../uploads/${folderId}`,
-          path.basename(oldImageUrl)
-        );
-
-        // Delete the old image from the filesystem
-        if (fs.existsSync(oldImagePath)) {
-          await fsPromises.unlink(oldImagePath);
-        } else {
-          return res
-            .status(404)
-            .json({ error: "Old image not found on the filesystem" });
-        }
-
-        // Save the new image details in the database
-        const newImageUrl = `/uploads/${req.file.filename}`;
-        const updateQuery = `
-                    UPDATE ${sanitizedFolderName}_images 
-                    SET image_url = $1 
-                    WHERE id = $2
-                `;
-        await pool.query(updateQuery, [newImageUrl, imageId]);
-
-        res.status(200).json({
-          message: "Image replaced successfully",
-          imageUrl: newImageUrl,
-        });
-      } catch (error) {
-        console.error("Error in refreshImage:", error);
-        res.status(500).json({ error: "Error replacing image" });
-      }
-    },
-  ],
 };
-module.exports = imgController;
+
+module.exports = userImgController;

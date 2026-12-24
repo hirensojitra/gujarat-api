@@ -39,7 +39,7 @@ if (!process.env.JWT_SECRET || process.env.JWT_SECRET.length < 32) {
 const limiter = require("./graphql/controllers/attempt-limiter");
 const { describe: describeClient } = require("./graphql/controllers/client-ip");
 const sessionToken = require("./graphql/controllers/session-token");
-const twoStep = require("./graphql/controllers/two-step");
+const { userFromRequest } = require("./graphql/controllers/request-user");
 // Lets sign-in code set the HttpOnly session cookie on the current response.
 app.use(sessionToken.sessionContext);
 
@@ -100,17 +100,6 @@ const graphqlUploadMiddleware = graphqlUploadExpress({
 });
 app.use("/graphql", graphqlUploadMiddleware);
 
-const getUserWithRoleById = async (userId) => {
-  const sql = `
-    SELECT ui.id as userid, r.code as role, ui.token_version
-    FROM users_info ui
-    JOIN roles r ON ui.role_id = r.id
-    WHERE ui.id = $1
-    LIMIT 1;
-  `;
-  const result = await pool.query(sql, [userId]);
-  return result.rows[0]; // returns { userid, role }
-};
 // ─── Serve uploaded files ───────────────────────────────────────────────────
 const path = require('path');
 app.use('/uploads', express.static(path.join(__dirname, 'uploads')));
@@ -314,34 +303,9 @@ async function startGraphQL() {
     // Session tokens are blanked in responses for pages that use the cookie.
     plugins: [sessionToken.stripBodyTokensPlugin],
     context: async ({ req, res }) => {
-      // The session cookie (or the older Authorization header). Checks the
-      // signature, expiry, "signed out everywhere" and the 30-day limit.
-      const token = sessionToken.tokenFromRequest(req);
-      let user = null;
-
-      if (token) {
-        try {
-          const payload = await sessionToken.verifySessionToken(token);
-          const row = await getUserWithRoleById(payload.user_id);
-          if (row) {
-            // Admin powers need a verified email address (and two-step
-            // sign-in when REQUIRE_ADMIN_TWO_STEP is on): until then the
-            // account counts as the lowest role.
-            const isAdminRole = row.role === "OWNER" || row.role === "ADMINISTRATOR";
-            const blocked =
-              !payload.email_verified ||
-              (isAdminRole && (await twoStep.adminNeedsTwoStep(payload.user_id)));
-            user = {
-              userid: row.userid,
-              role: blocked ? "VIEWER" : row.role,
-              email_verified: payload.email_verified,
-            };
-          }
-        } catch (err) {
-          if (err.name !== "SessionError") console.warn("Session check failed:", err.message);
-        }
-      }
-
+      // The signed-in user, with admin powers held back until the email is
+      // verified (and two-step is on, when required): see request-user.js.
+      const user = await userFromRequest(req);
       return { req, res, user, pool };
     },
   });
