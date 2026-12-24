@@ -11,19 +11,35 @@
 const path = require("path");
 
 const UPLOADS_ROOT = path.resolve(__dirname, "../../uploads");
-const DIR_PATTERN = /^[A-Za-z0-9]{1,32}$/;
-const FILE_PATTERN = /^[A-Za-z0-9._-]{1,200}$/;
+const fs = require("fs");
 
-/** Absolute path of the image's file, or null when the stored URL is not a safe uploads path. */
-function fileOfImage(row) {
-  const url = String((row && row.image_url) || "");
-  const m = url.match(/^\/?uploads\/(?:([^/]+)\/)?([^/]+)$/);
-  if (!m) return null;
-  const dir = m[1] || String(row.folder_id || "");
-  const file = m[2];
-  if (!DIR_PATTERN.test(dir) || !FILE_PATTERN.test(file) || file.startsWith(".")) return null;
+// A single path part: no slashes, no "..", not hidden, no control characters.
+const safePart = (part) =>
+  typeof part === "string" && part.length > 0 && part.length <= 255 &&
+  !/[\\/\x00-\x1f]/.test(part) && !part.startsWith(".");
+
+function inside(dir, file) {
+  if (!safePart(dir) || !safePart(file)) return null;
   const abs = path.resolve(UPLOADS_ROOT, dir, file);
   return abs.startsWith(UPLOADS_ROOT + path.sep) ? abs : null;
+}
+
+/**
+ * Absolute path of the image's file, or null when nothing safe is possible.
+ * Tries the place the stored URL names, then uploads/<folder_id>/<file name>
+ * (where older code always looked), and returns the first that exists; if
+ * neither exists yet, the first candidate (where a replacement is written).
+ */
+function fileOfImage(row) {
+  const url = String((row && row.image_url) || "").split(/[?#]/)[0];
+  const parts = url.replace(/^.*?\/?uploads\//, "").split("/");
+  if (!/(^|\/)uploads\//.test(url) || parts.length === 0) return null;
+  const file = parts[parts.length - 1];
+  const candidates = [];
+  if (parts.length === 2) candidates.push(inside(parts[0], file));
+  candidates.push(inside(String((row && row.folder_id) || ""), file));
+  const usable = candidates.filter(Boolean);
+  return usable.find((c) => fs.existsSync(c)) || usable[0] || null;
 }
 
 /** SQL for the image's URL with its folder written in (same as before for newer URLs). */
