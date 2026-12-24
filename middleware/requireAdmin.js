@@ -1,5 +1,5 @@
 const pool = require("../database");
-const { verifyRequest } = require("../graphql/controllers/session-token");
+const { verifyRequest, verifyRequestVerified } = require("../graphql/controllers/session-token");
 
 /**
  * Express middleware: lets the request through only for a signed-in
@@ -9,7 +9,7 @@ const { verifyRequest } = require("../graphql/controllers/session-token");
 async function requireAdmin(req, res, next) {
   let payload;
   try {
-    payload = await verifyRequest(req);
+    payload = await verifyRequestVerified(req);
   } catch (err) {
     return res.status(401).json({ error: err.message || "Not signed in." });
   }

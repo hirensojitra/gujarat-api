@@ -1,5 +1,6 @@
 const pool = require('../../database');
-const { verifyRequest } = require('../controllers/session-token');
+const { verifyRequest, verifyRequestVerified } = require('../controllers/session-token');
+const limiter = require('../controllers/attempt-limiter');
 
 // Limits for what a poster page may save with one form submission.
 const MAX_ID_LENGTH = 255;
@@ -10,7 +11,7 @@ const MAX_TOTAL_BYTES = 20000;
 
 /** Only a signed-in Administrator or Owner may read or delete tracking data. */
 async function ensureAdmin(req) {
-  const payload = await verifyRequest(req);
+  const payload = await verifyRequestVerified(req);
   const { rows } = await pool.query(
     `SELECT r.code
        FROM users_info ui
@@ -124,12 +125,13 @@ const resolvers = {
   },
   Mutation: {
     // Public on purpose: the poster page saves the form when someone generates a poster.
-    saveTrackData: async (_, { input }) => {
+    saveTrackData: async (_, { input }, { req } = {}) => {
       const { formData, imgParam } = input || {};
       if (!imgParam || typeof imgParam !== 'string' || imgParam.length > MAX_ID_LENGTH) {
         throw new Error('imgParam is required');
       }
       const clean = cleanFormData(formData);
+      limiter.trackFromIp(req);
       await ensureIndexes();
 
       const client = await pool.connect();

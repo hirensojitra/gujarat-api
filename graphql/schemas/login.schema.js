@@ -52,6 +52,8 @@ const typeDefs = gql`
 
   extend type Mutation {
     login(input: LoginInput!): AuthPayload!
+    "Sign out on this device: removes the session cookie."
+    signOut: Boolean!
   }
 
   extend type Query {

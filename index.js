@@ -10,15 +10,18 @@ const pool = require("./database");
 const app = express();
 const JWT_SECRET = process.env.JWT_SECRET;
 
+// ─── Visitor addresses and request ceiling ──────────────────────────────────
+// The web server in front of the API runs on this machine: trust the visitor
+// address it reports (X-Forwarded-For). Change with TRUST_PROXY if that moves.
+app.set("trust proxy", process.env.TRUST_PROXY || "loopback");
+const limiter = require("./graphql/controllers/attempt-limiter");
+const { describe: describeClient } = require("./graphql/controllers/client-ip");
+const sessionToken = require("./graphql/controllers/session-token");
+// Lets sign-in code set the HttpOnly session cookie on the current response.
+app.use(sessionToken.sessionContext);
+
 // ─── CORS CONFIG ────────────────────────────────────────────────────────────
-const allowedOrigins = [
-  "https://www.postnew.in",
-  "http://192.168.64.203:4500",
-  "http://192.168.1.14:4200",
-  "https://studio.apollographql.com",
-  "http://localhost:4200",
-  "http://localhost:4500"
-];
+const allowedOrigins = require("./graphql/controllers/allowed-origins");
 const corsOptions = {
   origin: (origin, callback) => {
     if (!origin || allowedOrigins.includes(origin)) {
@@ -31,6 +34,15 @@ const corsOptions = {
 };
 
 app.use(cors(corsOptions));
+// Request ceiling per visitor (after CORS, so a blocked browser sees the message).
+app.use((req, res, next) => {
+  if (req.method === "OPTIONS" || limiter.requestFromIp(req)) return next();
+  res.set("Retry-After", "60");
+  return res.status(429).json({ error: "Too many requests. Please wait a minute and try again." });
+});
+// What the server sees for your request: open it in a browser to check that
+// per-visitor limits are on. Shows only your own address.
+app.get("/api/v1/client-check", (req, res) => res.json(describeClient(req)));
 app.use(express.urlencoded({ extended: false }));
 app.use(bodyParser.json());
 app.options("/graphql", cors(corsOptions));
@@ -184,7 +196,6 @@ const { resolvers: electionResolvers } = require("./graphql/resolvers/election.r
 const { typeDefs: electoralZoneTypeDefs } = require("./graphql/schemas/electoral-zone.schema");
 const { typeDefs: accountTypeDefs } = require("./graphql/schemas/account.schema");
 const { resolvers: accountResolvers } = require("./graphql/resolvers/account.resolvers");
-const { isTokenCurrent } = require("./graphql/controllers/session-token");
 const { resolvers: electoralZoneResolvers } = require("./graphql/resolvers/electoral-zone.resolvers");
 
 // ─── Start Apollo Server and attach to Express ──────────────────────────────
@@ -250,27 +261,29 @@ async function startGraphQL() {
       electoralZoneResolvers,
       accountResolvers,
     ],
+    // Session tokens are blanked in responses for pages that use the cookie.
+    plugins: [sessionToken.stripBodyTokensPlugin],
     context: async ({ req, res }) => {
-      const authHeader = req.headers.authorization || "";
-      let token = null;
-      if (authHeader.startsWith("Bearer ")) {
-        token = authHeader.replace("Bearer ", "");
-      } else if (authHeader.split(".").length === 3) {
-        token = authHeader;
-      }
-
+      // The session cookie (or the older Authorization header). Checks the
+      // signature, expiry, "signed out everywhere" and the 30-day limit.
+      const token = sessionToken.tokenFromRequest(req);
       let user = null;
 
       if (token) {
         try {
-          const payload = jwt.verify(token, JWT_SECRET);
+          const payload = await sessionToken.verifySessionToken(token);
           const row = await getUserWithRoleById(payload.user_id);
-          // Tokens ended by "sign out of all devices" or a password change don't count
-          if (row && isTokenCurrent(payload, row.token_version)) {
-            user = { userid: row.userid, role: row.role };
+          if (row) {
+            user = {
+              userid: row.userid,
+              // Admin powers need a verified email address: until then the
+              // account counts as the lowest role.
+              role: payload.email_verified ? row.role : "VIEWER",
+              email_verified: payload.email_verified,
+            };
           }
         } catch (err) {
-          console.warn("❌ JWT verification failed:", err.message);
+          if (err.name !== "SessionError") console.warn("Session check failed:", err.message);
         }
       }
 

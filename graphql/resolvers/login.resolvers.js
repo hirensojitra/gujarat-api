@@ -1,13 +1,16 @@
 /* resolvers/user.resolvers.js ------------------------------------------- */
 const bcrypt = require("bcrypt");
-const jwt = require("jsonwebtoken");
 const pool = require("../../database");
-const { signSessionToken, isTokenCurrent } = require("../controllers/session-token");
+const {
+  signSessionToken,
+  verifySessionToken,
+  tokenFromRequest,
+  clearSessionCookie,
+  lifetimeOf,
+  authTimeOf,
+} = require("../controllers/session-token");
 const limiter = require("../controllers/attempt-limiter");
 
-const JWT_SECRET = process.env.JWT_SECRET;
-const TOKEN_TTL = "7d"; // change in one place
-const REFRESH_CUSHION_SEC = 24 * 60 * 60; // refresh if <24 h remain
 
 /* ───────────────────────── helpers ────────────────────────────────────── */
 // pull in birthday, gender, marital_status, plus look up language
@@ -89,19 +92,20 @@ function normaliseUser(r) {
   };
 }
 
-function signToken(u, rememberMe = false) {
-  return signSessionToken(u, rememberMe ? "7d" : "1d", u.token_version);
+function signToken(u, rememberMe = false, authTime) {
+  return signSessionToken(u, rememberMe ? "7d" : "1d", u.token_version, authTime);
 }
 
 /* ───────────────────────── resolvers ──────────────────────────────────── */
 const resolvers = {
   Mutation: {
     // Sign in with an email address or an active username.
-    async login(_, { input: { login_id, pass_key, rememberMe } }) {
+    async login(_, { input: { login_id, pass_key, rememberMe } }, { req } = {}) {
       const loginId = String(login_id || "").trim();
       if (!loginId || typeof pass_key !== "string" || !pass_key) {
         throw new Error("Invalid email or password.");
       }
+      limiter.loginFromIp(req);
       limiter.loginAttempt(loginId);
       const { rows, rowCount } = await pool.query(LOGIN_SQL, [loginId]);
       if (!rowCount) throw new Error("Invalid email or password.");
@@ -115,43 +119,43 @@ const resolvers = {
         user: normaliseUser(u),
       };
     },
+
+    async signOut(_, __, { req, res } = {}) {
+      clearSessionCookie(res, req);
+      return true;
+    },
   },
 
   Query: {
-    async validateToken(_, { token }, { req }) {
-      let jwtToken = token;
-      if (!jwtToken && req?.headers.authorization?.startsWith("Bearer ")) {
-        jwtToken = req.headers.authorization.split(" ")[1];
-      }
+    // Checks the current session and renews it (same "Remember me", but never
+    // past 30 days from sign-in). null means signed out.
+    async validateToken(_, { token }, { req, res } = {}) {
+      const jwtToken = token || tokenFromRequest(req);
       if (!jwtToken) return null;
 
       let decoded;
       try {
-        decoded = jwt.verify(jwtToken, JWT_SECRET);
+        decoded = await verifySessionToken(jwtToken);
       } catch (err) {
-        if (err.name === "TokenExpiredError") return null;
-        throw err;
+        if (err.name !== "SessionError") throw err;
+        clearSessionCookie(res, req);
+        return null;
       }
 
-      const { rows, rowCount } = await pool.query(GET_USER_BY_ID_SQL, [
-        decoded.user_id,
-      ]);
+      const { rows, rowCount } = await pool.query(GET_USER_BY_ID_SQL, [decoded.user_id]);
       if (!rowCount) return null;
-
       const u = rows[0];
-      // Signed out by "sign out of all devices" or a password change
-      if (!isTokenCurrent(decoded, u.token_version)) return null;
 
-      // Calculate original token validity to preserve rememberMe flag
-      const iat = decoded.iat || 0;
-      const exp = decoded.exp || 0;
-      const diffDays = (exp - iat) / (60 * 60 * 24);
-      const rememberMe = diffDays > 2; // typically 7 days if true, 1 day if false
-
-      return {
-        token: await signToken(u, rememberMe),
-        user: normaliseUser(u),
-      };
+      let renewed;
+      try {
+        renewed = await signToken(u, lifetimeOf(decoded) === "7d", authTimeOf(decoded));
+      } catch (err) {
+        if (err.name !== "SessionError") throw err;
+        // Less than a minute left of the 30 days.
+        clearSessionCookie(res, req);
+        return null;
+      }
+      return { token: renewed, user: normaliseUser(u) };
     },
     async hasRole(_, { user_id, role_code }) {
       const query = `SELECT 1 FROM users_info u JOIN roles r ON u.role_id = r.id WHERE u.id = $1 AND r.code = $2 LIMIT 1`;

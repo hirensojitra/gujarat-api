@@ -4,8 +4,10 @@ const pool = require("../../database");
 const { GET_USER_BY_ID_SQL, normaliseUser } = require("./login.resolvers");
 const {
   verifyRequest,
+  verifyRequestVerified,
   signSessionToken,
   lifetimeOf,
+  authTimeOf,
 } = require("../controllers/session-token");
 
 // Same rule as the database check on user_usernames.username
@@ -57,7 +59,9 @@ async function restartSessions(client, payload) {
   return signSessionToken(
     { user_id: payload.user_id, role_id: rows[0].role_id },
     lifetimeOf(payload),
-    rows[0].token_version
+    rows[0].token_version,
+    // Keeps the session's 30-day limit: this is not a new sign-in.
+    authTimeOf(payload)
   );
 }
 
@@ -95,7 +99,7 @@ const resolvers = {
 
   Mutation: {
     async changePassword(_, { currentPassword, newPassword }, { req }) {
-      const payload = await verifyRequest(req);
+      const payload = await verifyRequestVerified(req);
       const row = await loadUser(payload.user_id);
 
       if (row.pass_key) {
@@ -127,7 +131,7 @@ const resolvers = {
     },
 
     async setUsername(_, { username }, { req }) {
-      const { user_id } = await verifyRequest(req);
+      const { user_id } = await verifyRequestVerified(req);
       const name = String(username || "").trim();
       const problem = usernameProblem(name);
       if (problem) throw new Error(problem);

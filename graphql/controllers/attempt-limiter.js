@@ -36,6 +36,13 @@ function clear(name, key) {
 }
 
 const MIN = 60 * 1000;
+const { clientIp } = require("./client-ip");
+
+/** Same as take(), keyed by the visitor's address; skipped when it can't be told. */
+function takeIp(name, req, max, windowMs, message) {
+  const ip = clientIp(req);
+  if (ip) take(name, ip, max, windowMs, message);
+}
 
 module.exports = {
   /** 10 wrong passwords per sign-in name in 15 minutes. */
@@ -45,5 +52,28 @@ module.exports = {
   /** 5 code emails per address per hour (sign-up, resend, password reset together). */
   codeEmail: (email) =>
     take("code-email", email, 5, 60 * MIN, "Too many codes were sent to this email."),
+  // Per visitor (network address). Several people can share one address
+  // (an office, a mobile network), so these are looser than the ones above.
+  /** 30 sign-in tries per visitor in 15 minutes (any accounts). */
+  loginFromIp: (req) =>
+    takeIp("login-ip", req, 30, 15 * MIN, "Too many sign-in attempts from this network."),
+  /** 10 new accounts per visitor per hour. */
+  signUpFromIp: (req) =>
+    takeIp("sign-up-ip", req, 10, 60 * MIN, "Too many new accounts from this network."),
+  /** 10 code emails per visitor per hour (any addresses). */
+  codeEmailFromIp: (req) =>
+    takeIp("code-ip", req, 10, 60 * MIN, "Too many codes were requested from this network."),
+  /** 60 poster-form saves per visitor in 10 minutes. */
+  trackFromIp: (req) =>
+    takeIp("track-ip", req, 60, 10 * MIN, "Too many submissions from this network."),
+  /** General ceiling: 600 API requests per visitor per minute. Returns false when over. */
+  requestFromIp: (req) => {
+    try {
+      takeIp("req-ip", req, 600, MIN, "Too many requests.");
+      return true;
+    } catch {
+      return false;
+    }
+  },
   _reset: () => buckets.clear(),
 };

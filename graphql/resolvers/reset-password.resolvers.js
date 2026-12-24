@@ -76,7 +76,8 @@ const transporter = nodemailer.createTransport({
 });
 
 /** Helper: generate & send OTP, return { token, expiresAt } */
-async function sendResetOtp(email, userId) {
+async function sendResetOtp(email, userId, req) {
+  limiter.codeEmailFromIp(req);
   limiter.codeEmail(email);
   const otp = newCode();
   // The token holds only a keyed hash of the code; the code itself goes by email.
@@ -101,7 +102,7 @@ async function sendResetOtp(email, userId) {
 const resolvers = {
   Mutation: {
     // ─── Step 1: requestPasswordReset ────────────────────────
-    async requestPasswordReset(_, { email }) {
+    async requestPasswordReset(_, { email }, { req } = {}) {
       // ensure the email exists
       const { rows, rowCount } = await pool.query(
         `SELECT user_id FROM user_emails
@@ -116,7 +117,7 @@ const resolvers = {
 
       // generate & send the OTP
       const { token: reset_otp_token, expiresAt: otp_expires_at } =
-        await sendResetOtp(email, userId);
+        await sendResetOtp(email, userId, req);
 
       return { reset_otp_token, otp_expires_at };
     },

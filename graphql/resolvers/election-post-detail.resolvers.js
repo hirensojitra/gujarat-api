@@ -5,7 +5,7 @@ const jwt = require("jsonwebtoken");
 const fs = require("fs");
 const path = require("path");
 const pool = require("../../database");
-const { verifyRequest } = require("../controllers/session-token");
+const { verifyRequest, verifyRequestVerified } = require("../controllers/session-token");
 
 const JWT_SECRET = process.env.JWT_SECRET;
 
@@ -31,7 +31,7 @@ const JSONScalar = new GraphQLScalarType({
 
 /** Helper: ensure the request is from an ADMIN user */
 async function ensureAdmin(req) {
-  const payload = await verifyRequest(req);
+  const payload = await verifyRequestVerified(req);
   const { rows } = await pool.query(
     `SELECT r.code
        FROM users_info ui

@@ -3,7 +3,7 @@ const fs = require("fs");
 const path = require("path");
 const sharp = require("sharp");
 const pool = require("../../database");
-const { verifyRequest } = require("../controllers/session-token");
+const { verifyRequestVerified } = require("../controllers/session-token");
 
 const JWT_SECRET = process.env.JWT_SECRET;
 const uploadDir = path.join(__dirname, "../../uploads/profile");
@@ -66,7 +66,7 @@ function normaliseUser(r) {
 const resolvers = {
   Mutation: {
     async updateUserProfile(_, { input, image }, { req }) {
-      const payload = await verifyRequest(req);
+      const payload = await verifyRequestVerified(req);
       const userId = payload.user_id;
 
       const allowed = new Set([

@@ -110,3 +110,52 @@ git -C frontend rm -r --cached dist
 | `src/environments/environment.prod.ts` | `ng build` (production, CI) | `https://api.postnew.in` |
 
 You no longer need to edit `environment.ts` before a production build.
+
+## Per-visitor limits (visitor addresses)
+
+The API limits sign-in tries, sign-ups, code emails, poster-form saves and
+requests per minute for each visitor address. It can only tell visitors apart
+if the web server in front of it passes their address on.
+
+**Check:** open https://api.postnew.in/api/v1/client-check in a browser.
+
+- `"per_visitor_limits": "on"` and `your_address` is your own public address: all good.
+- `"off"`: the web server isn't sending the address. Per-visitor limits are
+  skipped (the per-account limits still work). Fix it in the web server's site
+  config for `api.postnew.in`, inside the `location` that proxies to the API:
+
+  ```nginx
+  proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+  proxy_set_header X-Real-IP       $remote_addr;
+  ```
+
+  then `nginx -t && systemctl reload nginx`.
+- The header must be set by the web server as above. If it only passes on
+  whatever the browser sent, visitors could fake their address.
+- `"behind_cloudflare": true`: the address seen is Cloudflare's, shared by many
+  visitors. Tell the developer before relying on per-visitor limits.
+
+Settings (in the server's `.env`, optional): `TRUST_PROXY` (default `loopback`:
+the web server runs on this machine) and `RATE_LIMIT_EXEMPT_IPS` (default the
+server's own address, so its website rendering isn't limited).
+
+## Sign-in sessions (HttpOnly cookie)
+
+Signing in puts the session in the `pn_session` cookie on `api.postnew.in`.
+It is HttpOnly (page scripts can't read it), Secure and SameSite=Lax. The API
+only accepts it from the sites in `graphql/controllers/allowed-origins.js`, so
+other sites can't make a browser use it. A session ends 30 days after sign-in
+at the latest, however often it is renewed.
+
+Browsers signed in before this change move over by themselves on their next
+visit (their readable `token` cookie is swapped for `pn_session`, then deleted).
+
+**About a week after deploying**, when open pages from before have gone, add
+this to the server's `.env` and restart the API:
+
+```
+SESSION_BODY_TOKENS=off
+```
+
+Then no API answer contains a sign-in token at all. Until then, answers to
+pages from before this change still include one.

@@ -81,7 +81,8 @@ function signJwt(payload, expiresIn = TOKEN_TTL) {
   return jwt.sign(payload, JWT_SECRET, { expiresIn });
 }
 
-async function sendOtp(email, userId) {
+async function sendOtp(email, userId, req) {
+  limiter.codeEmailFromIp(req);
   limiter.codeEmail(email);
   const otp = newCode();
   // The token holds only a keyed hash of the code; the code itself goes by email.
@@ -111,7 +112,7 @@ async function findUserByEmail(email) {
 const resolvers = {
   Mutation: {
     // New accounts always get the default role: a role sent by the caller is ignored.
-    async register(_, { input: { email, pass_key } }) {
+    async register(_, { input: { email, pass_key } }, { req } = {}) {
       const role_id = DEFAULT_ROLE_ID;
       const lowerEmail = String(email || "").trim().toLowerCase();
       if (!EMAIL_RE.test(lowerEmail) || lowerEmail.length > 254) {
@@ -119,6 +120,7 @@ const resolvers = {
       }
       const problem = passwordProblem(pass_key);
       if (problem) throw new Error(problem);
+      limiter.signUpFromIp(req);
       const { rowCount } = await pool.query(
         `SELECT 1 FROM user_emails WHERE LOWER(email)=LOWER($1)`,
         [lowerEmail]
@@ -140,7 +142,7 @@ const resolvers = {
       );
 
       const { token: email_otp_token, expiresAt: otp_expires_at } =
-        await sendOtp(lowerEmail, userId);
+        await sendOtp(lowerEmail, userId, req);
       return {
         token: "",
         user_id: userId,
@@ -176,7 +178,7 @@ const resolvers = {
       };
     },
 
-    async resendEmailOtp(_, { email }) {
+    async resendEmailOtp(_, { email }, { req } = {}) {
       const lowerEmail = email.toLowerCase();
       const { rows, rowCount } = await pool.query(
         `SELECT user_id FROM user_emails WHERE LOWER(email)=LOWER($1) AND is_primary=TRUE`,
@@ -192,7 +194,7 @@ const resolvers = {
       );
       if (state[0]?.is_verified) throw new Error("This email is already verified. Please sign in.");
       const { token: email_otp_token, expiresAt: otp_expires_at } =
-        await sendOtp(lowerEmail, userId);
+        await sendOtp(lowerEmail, userId, req);
       return { email_otp_token, otp_expires_at };
     },
 
