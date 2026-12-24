@@ -38,6 +38,9 @@ const upload = multer({
 /** A thumbnail file name such as "abc123.jpg": no folders, image types only. */
 const THUMB_NAME = /^[A-Za-z0-9_-]{1,100}\.(jpe?g|png|webp)$/i;
 
+/** Widths a list may ask for with ?w=. */
+const PREVIEW_WIDTHS = new Set(["320", "480"]);
+
 // Controller functions
 const imagesController = {
   // Upload new thumbnail
@@ -87,6 +90,21 @@ const imagesController = {
 
       if (!fs.existsSync(imagePath)) {
         return res.status(404).json({ error: "Thumbnail not found" });
+      }
+
+      // A small preview for lists (?w=320 or ?w=480). Browsers keep it for a day,
+      // then ask again; an unchanged file is answered with 304 and no picture.
+      // Requests without w are not cached, so an admin sees a new thumbnail at once.
+      if (PREVIEW_WIDTHS.has(req.query.w)) {
+        const { mtimeMs, size } = await fs.promises.stat(imagePath);
+        res.set("Cache-Control", "public, max-age=86400, stale-while-revalidate=604800");
+        res.set("ETag", `"${req.query.w}-${Math.round(mtimeMs)}-${size}"`);
+        if (req.fresh) return res.status(304).end();
+        const preview = await sharp(imagePath)
+          .resize({ width: Number(req.query.w), withoutEnlargement: true })
+          .webp({ quality: 78 })
+          .toBuffer();
+        return res.type("image/webp").send(preview);
       }
 
       // Load the image using Sharp
@@ -143,6 +161,8 @@ const imagesController = {
       image.pipe(res);
     } catch (error) {
       console.error("Error fetching image:", error);
+      res.removeHeader("Cache-Control");
+      res.removeHeader("ETag");
       res.status(500).json({ error: "Error fetching image" });
     }
   },

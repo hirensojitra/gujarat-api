@@ -228,7 +228,7 @@ const resolvers = {
       const listSql = `
         SELECT ${listColumns(info)} FROM post_details
         WHERE ${where}
-        ORDER BY ${sortColumn} ${validOrder}
+        ORDER BY ${sortColumn} ${validOrder}, id
         LIMIT $${nextIndex} OFFSET $${nextIndex + 1};
       `;
       const listParams = [...params, limit, offset];
