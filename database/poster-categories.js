@@ -119,16 +119,16 @@ async function findOrAdd(db, table, name, categoryId) {
   const mine = categoryId ? "AND category_id = $2" : "";
   const args = categoryId ? [name, categoryId] : [name];
   const found = await db.query(
-    `SELECT id FROM ${table} WHERE LOWER(TRIM(name)) = LOWER($1) ${mine} ORDER BY id LIMIT 1`,
+    `SELECT id FROM ${table} WHERE LOWER(TRIM(name)) = LOWER($1::text) ${mine} ORDER BY id LIMIT 1`,
     args
   );
   if (found.rows.length) return found.rows[0].id;
   const added = categoryId
     ? await db.query(
-        `INSERT INTO poster_subcategories (name, description, category_id, active) VALUES ($1, $1, $2, TRUE) RETURNING id`,
+        `INSERT INTO poster_subcategories (name, description, category_id, active) VALUES ($1::text, $1::text, $2, TRUE) RETURNING id`,
         args
       )
-    : await db.query(`INSERT INTO poster_categories (name, description, active) VALUES ($1, $1, TRUE) RETURNING id`, args);
+    : await db.query(`INSERT INTO poster_categories (name, description, active) VALUES ($1::text, $1::text, TRUE) RETURNING id`, args);
   return added.rows[0].id;
 }
 
@@ -152,7 +152,7 @@ async function assignPosterCategories() {
       for (const [id, was] of Object.entries(posters)) {
         if (was === subId) continue;
         const { rowCount } = await db.query(
-          "UPDATE post_details SET subcategory_id = $1 WHERE id = $2 AND subcategory_id IS NOT DISTINCT FROM $3::int",
+          "UPDATE post_details SET subcategory_id = $1 WHERE id = $2 AND subcategory_id::text IS NOT DISTINCT FROM $3::text",
           [subId, id, was]
         );
         if (rowCount) before[id] = was;
