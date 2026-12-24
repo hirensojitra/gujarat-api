@@ -232,6 +232,40 @@ const typeDefs = gql`
     can_manage: Boolean!
   }
 
+  type DataDeletionRequest {
+    id: ID!
+    mobile: String
+    email: String
+    requested_at: String!
+    "Days left of the 30 promised on the data deletion page; negative when late."
+    days_left: Int!
+    "The person with this mobile number in the contacts, if any."
+    contact: DataDeletionContact
+    "The account with this email, if any."
+    account: DataDeletionAccount
+  }
+
+  type DataDeletionContact {
+    id: ID!
+    name: String
+    village: String
+    forms: Int!
+  }
+
+  type DataDeletionAccount {
+    id: ID!
+    name: String
+    pictures: Int!
+    "Why this account can't be deleted now; null when it can."
+    blocked: String
+  }
+
+  type DataDeletionResult {
+    forms: Int!
+    contact: Boolean!
+    account: Boolean!
+  }
+
   type TrackOptOutResult {
     message: String!
   }
@@ -239,6 +273,8 @@ const typeDefs = gql`
   type Query {
     trackAuditLog(page: Int, limit: Int, action: String): TrackAuditPage!
     trackPrivacy: TrackPrivacy!
+    dataDeletionRequests: [DataDeletionRequest!]!
+    dataDeletionOpenCount: Int!
     trackRetentionPreview(months: Int!): TrackCleanupCount!
     getTrackData(imgParam: String!): [ValueSet]
     getAllTrackedPosters: [TrackedPosterStats]
@@ -259,6 +295,11 @@ const typeDefs = gql`
   type Mutation {
     "Public: stop a number from being contacted."
     requestTrackOptOut(mobile: String!): TrackOptOutResult!
+    "Public: ask for the data of a mobile number, or the account of an email, to be deleted."
+    requestDataDeletion(mobile: String, email: String): TrackOptOutResult!
+    "Deletes the contact and the account the request names. Accounts: Owner only."
+    approveDataDeletion(id: ID!): DataDeletionResult!
+    rejectDataDeletion(id: ID!): Boolean!
     setTrackContactOptOut(id: ID!, optedOut: Boolean!): TrackContact!
     "Records an export or printout made in the browser."
     logTrackExport(imgParam: String!, kind: String!, rows: Int!): Boolean!

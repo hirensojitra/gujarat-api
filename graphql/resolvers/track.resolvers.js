@@ -2,6 +2,8 @@ const pool = require('../../database');
 const { verifyRequestVerified } = require('../controllers/session-token');
 const limiter = require('../controllers/attempt-limiter');
 const contacts = require('../controllers/track-contacts');
+const deletions = require('../controllers/deletion-requests');
+const accounts = require('../controllers/erase-account');
 
 // Limits for what a poster page may save with one form submission.
 const MAX_ID_LENGTH = 255;
@@ -16,6 +18,8 @@ const MAX_TAG_LENGTH = 40;
 const MAX_TEXT_LENGTH = 200;
 const OPT_OUT_REPLY =
   'Done. If this number is in our list, we will not contact it about posters again. / થઈ ગયું. જો આ નંબર અમારી યાદીમાં હશે, તો પોસ્ટર અંગે ફરી સંપર્ક નહીં કરીએ.';
+
+const DELETION_REPLY = 'We have your request. / તમારી વિનંતી મળી ગઈ છે.';
 
 /** Only a signed-in Administrator or Owner may read or change tracking data. Returns their user id. */
 async function ensureAdmin(req) {
@@ -288,6 +292,13 @@ async function inTransaction(work) {
   } finally {
     client.release();
   }
+}
+
+/** Removes a person and every form they filled in. Returns the number of forms, or null when there is no such person. */
+async function eraseContact(client, contactId) {
+  const forms = await client.query('DELETE FROM ValueSet WHERE contact_id = $1', [contactId]);
+  const { rowCount } = await client.query('DELETE FROM track_contacts WHERE id = $1', [contactId]);
+  return rowCount ? forms.rowCount : null;
 }
 
 const EXPORT_LIMIT = 10000;
@@ -643,6 +654,31 @@ const resolvers = {
         can_manage: req.trackRole === 'OWNER',
       };
     },
+    dataDeletionOpenCount: async (_, __, { req }) => {
+      await adminReady(req);
+      return deletions.countOpen();
+    },
+    dataDeletionRequests: async (_, __, { req }) => {
+      await adminReady(req);
+      const open = await deletions.listOpen();
+      const found = await pool.query(
+        `SELECT c.id, c.mobile, c.name, c.village,
+                (SELECT COUNT(*)::int FROM ValueSet vs WHERE vs.contact_id = c.id) AS forms
+           FROM track_contacts c WHERE c.mobile = ANY($1::text[])`,
+        [open.map((r) => r.mobile).filter(Boolean)]
+      );
+      const list = [];
+      for (const r of open) {
+        const account = await accounts.findAccount(r.email);
+        list.push({
+          ...r,
+          requested_at: toIso(r.requested_at),
+          contact: found.rows.find((c) => c.mobile === r.mobile) || null,
+          account: account && { ...account, blocked: accounts.blockedReason(account) },
+        });
+      }
+      return list;
+    },
     trackRetentionPreview: async (_, { months }, { req }) => {
       await adminReady(req);
       return contacts.retentionPreview(retentionMonths(months));
@@ -931,10 +967,9 @@ const resolvers = {
       const userId = await adminReady(req);
       const contactId = intId(id, 'contact id');
       const forms = await inTransaction(async (client) => {
-        const res = await client.query('DELETE FROM ValueSet WHERE contact_id = $1', [contactId]);
-        const { rowCount } = await client.query('DELETE FROM track_contacts WHERE id = $1', [contactId]);
-        if (!rowCount) throw new Error('Contact not found');
-        return res.rowCount;
+        const removed = await eraseContact(client, contactId);
+        if (removed === null) throw new Error('Contact not found');
+        return removed;
       });
       // The log keeps the id only: the person asked for their details to go.
       await contacts.audit(pool, userId, 'delete', `Deleted contact #${contactId} and their ${forms} form(s)`, { contact_id: contactId, forms });
@@ -960,6 +995,60 @@ const resolvers = {
         await contacts.audit(pool, null, 'opt_out', `Contact #${rows[0].id} asked not to be contacted`, { contact_id: rows[0].id, source: 'visitor' });
       }
       return { message: OPT_OUT_REPLY };
+    },
+    /** Public. The answer never says whether we know the number or email. */
+    requestDataDeletion: async (_, { mobile, email }, { req } = {}) => {
+      limiter.deletionRequest(req);
+      const typed = String(mobile || '').trim();
+      const number = typed.length <= 30 && /^[\d\s+()-]+$/.test(typed) ? contacts.normalizeMobile(typed) : null;
+      const address = deletions.normalizeEmail(email);
+      if (typed && !number) throw new Error('Enter a valid mobile number');
+      if (String(email || '').trim() && !address) throw new Error('Enter a valid email address');
+      if (!number && !address) throw new Error('Enter a mobile number or an email address');
+      await deletions.add(number, address);
+      return { message: DELETION_REPLY };
+    },
+    approveDataDeletion: async (_, { id }, { req }) => {
+      const userId = await adminReady(req);
+      const requestId = intId(id, 'request id');
+      await deletions.ensureTable();
+      await accounts.ensureTables();
+      let removeFiles = null;
+      const result = await inTransaction(async (client) => {
+        const request = await deletions.lockOpen(client, requestId);
+        const account = await accounts.findAccount(request.email, client);
+        if (account) {
+          if (req.trackRole !== 'OWNER') throw new Error('Only the Owner can delete an account');
+          const blocked = accounts.blockedReason(account);
+          if (blocked) throw new Error(blocked);
+          removeFiles = await accounts.eraseAccount(client, account.id);
+        }
+        const person = request.mobile
+          ? (await client.query('SELECT id FROM track_contacts WHERE mobile = $1', [request.mobile])).rows[0]
+          : null;
+        const forms = person ? await eraseContact(client, person.id) : null;
+        await deletions.close(client, requestId, 'done', userId);
+        return { contact_id: person ? person.id : null, forms: forms || 0, contact: forms !== null, account: !!account };
+      });
+      if (removeFiles) await removeFiles();
+      const what = [
+        result.contact && `contact #${result.contact_id} and their ${result.forms} form(s)`,
+        result.account && 'an account',
+      ].filter(Boolean).join(' and ');
+      await contacts.audit(pool, userId, 'delete', `Data deletion request #${requestId}: ${what ? 'deleted ' + what : 'nothing was found to delete'}`,
+        { request_id: requestId, contact_id: result.contact_id, forms: result.forms, account: result.account });
+      return result;
+    },
+    rejectDataDeletion: async (_, { id }, { req }) => {
+      const userId = await adminReady(req);
+      const requestId = intId(id, 'request id');
+      await deletions.ensureTable();
+      await inTransaction(async (client) => {
+        await deletions.lockOpen(client, requestId);
+        await deletions.close(client, requestId, 'rejected', userId);
+      });
+      await contacts.audit(pool, userId, 'delete', `Data deletion request #${requestId}: rejected, nothing deleted`, { request_id: requestId });
+      return true;
     },
     setTrackContactOptOut: async (_, { id, optedOut }, { req }) => {
       const userId = await adminReady(req);

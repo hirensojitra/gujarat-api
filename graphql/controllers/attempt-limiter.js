@@ -85,6 +85,11 @@ module.exports = {
     takeIp("optout-ip", req, 5, 60 * MIN, "Too many requests. Try again later."),
   optOutForNumber: (mobile) =>
     take("optout-number", mobile, 3, 24 * 60 * MIN, "Too many requests. Try again later."),
+  /** 5 data deletion requests per visitor an hour, and 200 a day in all: the list must stay readable. */
+  deletionRequest: (req) => {
+    takeIp("deletion-ip", req, 5, 60 * MIN, "Too many requests. Try again later.");
+    take("deletion-all", "all", 200, 24 * 60 * MIN, "Too many requests. Try again later.");
+  },
   trackFromIp: (req) =>
     takeIp("track-ip", req, 60, 10 * MIN, "Too many submissions from this network."),
   /** General ceiling: 600 API requests per visitor per minute. Returns false when over. */
