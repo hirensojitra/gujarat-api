@@ -15,6 +15,12 @@ const typeDefs = gql`
     value_data: JSON!
     timestamp: String!
     contact_id: ID
+    "Who filled in this form, read from its answers."
+    name: String
+    village: String
+    mobile: String
+    "This person asked not to be contacted."
+    opted_out: Boolean!
   }
 
   input FormDataInput {
@@ -34,6 +40,12 @@ const typeDefs = gql`
     total_downloads: Int!
     unique_contacts: Int!
     latest_download: String
+    "Forms in the last 7 days, today included (India time)."
+    last_7_days: Int!
+    "Forms in the 7 days before those."
+    previous_7_days: Int!
+    "on (collecting forms), off (tracking switched off), deleted or gone"
+    state: String!
   }
 
   "One person who filled in a tracked poster, found by mobile number."

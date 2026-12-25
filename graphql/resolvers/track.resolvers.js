@@ -381,9 +381,10 @@ const resolvers = {
       await adminReady(req);
       try {
         const result = await pool.query(
-          `SELECT vs.id, vs.key_set_id, vs.value_data, vs.timestamp, vs.contact_id
+          `SELECT vs.id, vs.key_set_id, vs.value_data, vs.timestamp, vs.contact_id, c.opted_out
              FROM KeySet ks
              JOIN ValueSet vs ON ks.id = vs.key_set_id
+             LEFT JOIN track_contacts c ON c.id = vs.contact_id
             WHERE ks.img_id = $1
             ORDER BY vs.timestamp DESC`,
           [imgParam]
@@ -394,6 +395,9 @@ const resolvers = {
           value_data: row.value_data,
           timestamp: toIso(row.timestamp),
           contact_id: row.contact_id,
+          ...contacts.pickDetails(row.value_data),
+          mobile: contacts.pickMobile(row.value_data),
+          opted_out: row.opted_out === true,
         }));
       } catch (error) {
         console.error('Error fetching track data:', error);
@@ -403,9 +407,14 @@ const resolvers = {
     getAllTrackedPosters: async (_, __, { req }) => {
       await adminReady(req);
       try {
+        // Midnight in India, some days ago.
+        const daysAgo = (n) => `(((NOW() AT TIME ZONE ${IST})::date - ${n})::timestamp AT TIME ZONE ${IST})`;
         const result = await pool.query(`
           SELECT ks.img_id, MAX(pd.title) AS title, COUNT(vs.id) AS total_downloads,
-                 COUNT(DISTINCT vs.contact_id) AS unique_contacts, MAX(vs.timestamp) AS latest_download
+                 COUNT(DISTINCT vs.contact_id) AS unique_contacts, MAX(vs.timestamp) AS latest_download,
+                 COUNT(vs.id) FILTER (WHERE vs.timestamp >= ${daysAgo(6)}) AS last_7_days,
+                 COUNT(vs.id) FILTER (WHERE vs.timestamp >= ${daysAgo(13)} AND vs.timestamp < ${daysAgo(6)}) AS previous_7_days,
+                 COUNT(pd.id) > 0 AS found, BOOL_OR(pd.deleted) AS deleted, BOOL_OR(pd.track) AS track
             FROM KeySet ks
             JOIN ValueSet vs ON ks.id = vs.key_set_id
             LEFT JOIN post_details pd ON pd.id = ks.img_id
@@ -418,6 +427,9 @@ const resolvers = {
           total_downloads: parseInt(row.total_downloads, 10),
           unique_contacts: parseInt(row.unique_contacts, 10) || 0,
           latest_download: toIso(row.latest_download),
+          last_7_days: parseInt(row.last_7_days, 10) || 0,
+          previous_7_days: parseInt(row.previous_7_days, 10) || 0,
+          state: !row.found ? 'gone' : row.deleted ? 'deleted' : row.track ? 'on' : 'off',
         }));
       } catch (error) {
         console.error('Error fetching all tracked posters:', error);
