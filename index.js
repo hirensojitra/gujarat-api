@@ -233,6 +233,8 @@ const { typeDefs: accountTypeDefs } = require("./graphql/schemas/account.schema"
 const { resolvers: accountResolvers } = require("./graphql/resolvers/account.resolvers");
 const { typeDefs: twoStepTypeDefs } = require("./graphql/schemas/two-step.schema");
 const { resolvers: twoStepResolvers } = require("./graphql/resolvers/two-step.resolvers");
+const { typeDefs: statesTypeDefs } = require("./graphql/schemas/states.schema");
+const { resolvers: statesResolvers } = require("./graphql/resolvers/states.resolvers");
 const { resolvers: electoralZoneResolvers } = require("./graphql/resolvers/electoral-zone.resolvers");
 
 // ─── Start Apollo Server and attach to Express ──────────────────────────────
@@ -268,6 +270,7 @@ async function startGraphQL() {
       electoralZoneTypeDefs,
       accountTypeDefs,
       twoStepTypeDefs,
+      statesTypeDefs,
     ],
     resolvers: [
       { Upload: GraphQLUpload },
@@ -299,6 +302,7 @@ async function startGraphQL() {
       electoralZoneResolvers,
       accountResolvers,
       twoStepResolvers,
+      statesResolvers,
     ],
     // Session tokens are blanked in responses for pages that use the cookie.
     plugins: [sessionToken.stripBodyTokensPlugin],
@@ -321,6 +325,7 @@ startGraphQL()
     app.listen(PORT, () => {
       console.log(`🚀 Server ready at http://localhost:${PORT}`);
       console.log(`🔮 GraphQL endpoint at http://localhost:${PORT}/graphql`);
+      require("./graphql/controllers/states").ensureStates().catch(() => {}); // says so itself, tries again later
       require("./database/poster-categories").assignPosterCategories().catch((err) => console.error("Poster categories:", err.message));
     });
   })

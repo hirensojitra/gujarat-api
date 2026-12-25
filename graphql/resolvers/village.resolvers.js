@@ -1,4 +1,5 @@
 const pool = require("../../database/index");
+const { orderBy } = require("../controllers/sort");
 const { onlyRoles, ADMINS } = require("../controllers/only-roles");
 
 const resolvers = {
@@ -9,15 +10,13 @@ const resolvers = {
       return result.rows[0]?.id || null;
     },
 
-    getVillages: async (_, { taluka_id, pagination }) => {
+    getVillages: async (_, { taluka_id, pagination = {} }) => {
       const {
         page = 1,
         limit = 10,
-        sortBy = "name",
-        sortOrder = "ASC",
       } = pagination;
       const offset = (page - 1) * limit;
-      const query = `SELECT * FROM villages WHERE taluka_id = $1 AND is_deleted = FALSE ORDER BY ${sortBy} ${sortOrder} LIMIT $2 OFFSET $3;`;
+      const query = `SELECT * FROM villages WHERE taluka_id = $1 AND is_deleted = FALSE ORDER BY ${orderBy(pagination)} LIMIT $2 OFFSET $3;`;
       const result = await pool.query(query, [taluka_id, limit, offset]);
       return result.rows;
     },
@@ -26,11 +25,9 @@ const resolvers = {
       const {
         page = 1,
         limit = 1000,
-        sortBy = "name",
-        sortOrder = "ASC",
       } = pagination;
       const offset = (page - 1) * limit;
-      const query = `SELECT * FROM villages WHERE taluka_id = $1 AND is_deleted = FALSE ORDER BY ${sortBy} ${sortOrder} LIMIT $2 OFFSET $3;`;
+      const query = `SELECT * FROM villages WHERE taluka_id = $1 AND is_deleted = FALSE ORDER BY ${orderBy(pagination)} LIMIT $2 OFFSET $3;`;
       const result = await pool.query(query, [taluka_id, limit, offset]);
       return result.rows;
     },
@@ -39,24 +36,20 @@ const resolvers = {
       const {
         page = 1,
         limit = 1000,
-        sortBy = "name",
-        sortOrder = "ASC",
       } = pagination;
       const offset = (page - 1) * limit;
-      const query = `SELECT * FROM villages WHERE taluka_id = $1 AND is_deleted = TRUE ORDER BY ${sortBy} ${sortOrder} LIMIT $2 OFFSET $3;`;
+      const query = `SELECT * FROM villages WHERE taluka_id = $1 AND is_deleted = TRUE ORDER BY ${orderBy(pagination)} LIMIT $2 OFFSET $3;`;
       const result = await pool.query(query, [taluka_id, limit, offset]);
       return result.rows;
     },
 
-    getDeletedVillages: async (_, { pagination }) => {
+    getDeletedVillages: async (_, { pagination = {} }) => {
       const {
         page = 1,
         limit = 10,
-        sortBy = "name",
-        sortOrder = "ASC",
       } = pagination;
       const offset = (page - 1) * limit;
-      const query = `SELECT * FROM villages WHERE is_deleted = TRUE ORDER BY ${sortBy} ${sortOrder} LIMIT $1 OFFSET $2;`;
+      const query = `SELECT * FROM villages WHERE is_deleted = TRUE ORDER BY ${orderBy(pagination)} LIMIT $1 OFFSET $2;`;
       const result = await pool.query(query, [limit, offset]);
       return result.rows;
     },
@@ -138,9 +131,7 @@ const resolvers = {
           `
             SELECT id, name, gu_name FROM villages
             WHERE taluka_id = $1 AND is_deleted = FALSE
-            ORDER BY ${activePagination.sortBy || "name"} ${
-            activePagination.sortOrder || "ASC"
-          }
+            ORDER BY ${orderBy(activePagination)}
             LIMIT $2 OFFSET $3
           `,
           [
@@ -154,9 +145,7 @@ const resolvers = {
           `
             SELECT id, name, gu_name FROM villages
             WHERE taluka_id = $1 AND is_deleted = TRUE
-            ORDER BY ${deletedPagination.sortBy || "name"} ${
-            deletedPagination.sortOrder || "ASC"
-          }
+            ORDER BY ${orderBy(deletedPagination)}
             LIMIT $2 OFFSET $3
           `,
           [

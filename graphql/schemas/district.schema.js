@@ -36,7 +36,8 @@ const typeDefs = gql`
   }
 
   type Query {
-    getDistricts(pagination: PaginationInput): [District]
+    "Without a state: Gujarat's districts"
+    getDistricts(state_id: ID, pagination: PaginationInput): [District]
     getDeletedDistricts(pagination: PaginationInput): [District]
     getDistrictById(id: ID!): District
     getDeletedDistrictById(id: ID!): District

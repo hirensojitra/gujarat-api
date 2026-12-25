@@ -1,32 +1,33 @@
 const pool = require("../../database/index");
+const { stateIdOrHome } = require("../controllers/states");
+const { orderBy } = require("../controllers/sort");
 const { onlyRoles, ADMINS } = require("../controllers/only-roles");
 
 const resolvers = {
   Query: {
     getSelectedDistrictId: async () => {
+      const stateId = await stateIdOrHome();
       const query = `
         SELECT id FROM districts
-        WHERE is_deleted = FALSE
+        WHERE is_deleted = FALSE ${stateId ? "AND state_id = $1" : ""}
         ORDER BY name ASC
         LIMIT 1;
       `;
-      const result = await pool.query(query);
+      const result = await pool.query(query, stateId ? [stateId] : []);
       return result.rows[0]?.id || null;
     },
 
-    getTalukas: async (_, { district_id, pagination }) => {
+    getTalukas: async (_, { district_id, pagination = {} }) => {
       const {
         page = 1,
         limit = 10,
-        sortBy = "name",
-        sortOrder = "ASC",
       } = pagination;
       const offset = (page - 1) * limit;
 
       const query = `
         SELECT * FROM talukas
         WHERE district_id = $1 AND is_deleted = FALSE
-        ORDER BY ${sortBy} ${sortOrder}
+        ORDER BY ${orderBy(pagination)}
         LIMIT $2 OFFSET $3;
       `;
       const result = await pool.query(query, [district_id, limit, offset]);
@@ -37,15 +38,13 @@ const resolvers = {
       const {
         page = 1,
         limit = 1000,
-        sortBy = "name",
-        sortOrder = "ASC",
       } = pagination;
       const offset = (page - 1) * limit;
 
       const query = `
         SELECT * FROM talukas
         WHERE district_id = $1 AND is_deleted = FALSE
-        ORDER BY ${sortBy} ${sortOrder}
+        ORDER BY ${orderBy(pagination)}
         LIMIT $2 OFFSET $3;
       `;
       const result = await pool.query(query, [district_id, limit, offset]);
@@ -59,34 +58,30 @@ const resolvers = {
       const {
         page = 1,
         limit = 1000,
-        sortBy = "name",
-        sortOrder = "ASC",
       } = pagination;
       const offset = (page - 1) * limit;
 
       const query = `
         SELECT * FROM talukas
         WHERE district_id = $1 AND is_deleted = TRUE
-        ORDER BY ${sortBy} ${sortOrder}
+        ORDER BY ${orderBy(pagination)}
         LIMIT $2 OFFSET $3;
       `;
       const result = await pool.query(query, [district_id, limit, offset]);
       return result.rows;
     },
 
-    getDeletedTalukas: async (_, { pagination }) => {
+    getDeletedTalukas: async (_, { pagination = {} }) => {
       const {
         page = 1,
         limit = 10,
-        sortBy = "name",
-        sortOrder = "ASC",
       } = pagination;
       const offset = (page - 1) * limit;
 
       const query = `
         SELECT * FROM talukas
         WHERE is_deleted = TRUE
-        ORDER BY ${sortBy} ${sortOrder}
+        ORDER BY ${orderBy(pagination)}
         LIMIT $1 OFFSET $2;
       `;
       const result = await pool.query(query, [limit, offset]);
@@ -163,9 +158,7 @@ const resolvers = {
           FROM talukas t
           JOIN districts d ON d.id = t.district_id
           WHERE t.district_id = $1 AND t.is_deleted = FALSE
-          ORDER BY ${activePagination.sortBy || "t.name"} ${
-            activePagination.sortOrder || "ASC"
-          }
+          ORDER BY ${orderBy(activePagination, undefined, "t.")}
           LIMIT $2 OFFSET $3
         `,
           [
@@ -181,9 +174,7 @@ const resolvers = {
           FROM talukas t
           JOIN districts d ON d.id = t.district_id
           WHERE t.district_id = $1 AND t.is_deleted = TRUE
-          ORDER BY ${deletedPagination.sortBy || "t.name"} ${
-            deletedPagination.sortOrder || "ASC"
-          }
+          ORDER BY ${orderBy(deletedPagination, undefined, "t.")}
           LIMIT $2 OFFSET $3
         `,
           [
@@ -240,8 +231,8 @@ const resolvers = {
       return result.rows[0];
     },
 
-    createTalukas: async (_, { districts }) => {
-      const insertQueries = districts.map((district) => {
+    createTalukas: async (_, { talukas }) => {
+      const insertQueries = talukas.map((district) => {
         return pool.query(
           `
             INSERT INTO talukas (name, gu_name, district_id, is_deleted)

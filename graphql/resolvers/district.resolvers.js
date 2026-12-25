@@ -1,5 +1,6 @@
 // ./graphql/resolvers/district.resolvers.js
 const pool = require("../../database/index");
+const { stateIdOrHome } = require("../controllers/states");
 const { onlyRoles, ADMINS } = require("../controllers/only-roles");
 
 // Utility for dynamic update
@@ -23,7 +24,7 @@ function buildUpdateQuery(table, id, data) {
 
 const resolvers = {
   Query: {
-    getDistricts: async (_, { pagination = {} }) => {
+    getDistricts: async (_, { state_id, pagination = {} }) => {
       const allowedFields = ['id', 'name', 'gu_name'];
       const allowedOrders = ['ASC', 'DESC'];
 
@@ -34,6 +35,11 @@ const resolvers = {
       const offset = (page - 1) * limit;
       const params = [limit, offset];
       let whereClause = "WHERE is_deleted = FALSE";
+      const stateId = await stateIdOrHome(state_id);
+      if (stateId) {
+        params.push(stateId);
+        whereClause += ` AND state_id = $${params.length}`;
+      }
       if (search) {
         params.push(`%${search}%`);
         whereClause += ` AND (name ILIKE $${params.length} OR gu_name ILIKE $${params.length})`;

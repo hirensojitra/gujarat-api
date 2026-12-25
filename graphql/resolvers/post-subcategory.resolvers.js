@@ -1,5 +1,8 @@
 const pool = require("../../database/index");
+const { orderBy } = require("../controllers/sort");
 const { onlyRoles, OWNER } = require("../controllers/only-roles");
+
+const SORTS = ["name", "id", "description"];
 
 const resolvers = {
   Query: {
@@ -22,8 +25,6 @@ const resolvers = {
       const {
         page = 1,
         limit = 10,
-        sortBy = "name",
-        sortOrder = "ASC",
       } = pagination;
       const offset = (page - 1) * limit;
 
@@ -32,7 +33,7 @@ const resolvers = {
         SELECT *
         FROM poster_subcategories
         WHERE category_id = $1 AND active = TRUE
-        ORDER BY ${sortBy} ${sortOrder}
+        ORDER BY ${orderBy(pagination, SORTS)}
         LIMIT $2 OFFSET $3;
       `,
         [category_id, limit, offset]
@@ -48,8 +49,6 @@ const resolvers = {
       const {
         page = 1,
         limit = 10,
-        sortBy = "name",
-        sortOrder = "ASC",
       } = pagination;
       const offset = (page - 1) * limit;
 
@@ -58,7 +57,7 @@ const resolvers = {
         SELECT *
         FROM poster_subcategories
         WHERE category_id = $1 AND active = FALSE
-        ORDER BY ${sortBy} ${sortOrder}
+        ORDER BY ${orderBy(pagination, SORTS)}
         LIMIT $2 OFFSET $3;
       `,
         [category_id, limit, offset]
@@ -71,8 +70,6 @@ const resolvers = {
       const {
         page = 1,
         limit = 10,
-        sortBy = "name",
-        sortOrder = "ASC",
       } = pagination;
       const offset = (page - 1) * limit;
 
@@ -81,7 +78,7 @@ const resolvers = {
         SELECT *
         FROM poster_subcategories
         WHERE active = FALSE
-        ORDER BY ${sortBy} ${sortOrder}
+        ORDER BY ${orderBy(pagination, SORTS)}
         LIMIT $1 OFFSET $2;
       `,
         [limit, offset]
@@ -201,7 +198,7 @@ const resolvers = {
              AND cat.active = TRUE
            WHERE sub.category_id = $1
              AND sub.active      = $2
-          ORDER BY sub.${sortBy} ${sortOrder}
+          ORDER BY ${orderBy({ sortBy, sortOrder }, SORTS, "sub.")}
           LIMIT  $3
          OFFSET  $4;
           `,
