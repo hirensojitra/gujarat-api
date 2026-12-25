@@ -1,5 +1,6 @@
 // language.resolvers.js
 const pool = require("../../database");
+const { onlyRoles, OWNER } = require("../controllers/only-roles");
 
 const LANGUAGE_FIELDS = "id, code, name, local_name";
 
@@ -25,7 +26,7 @@ const resolvers = {
     },
   },
 
-  Mutation: {
+  Mutation: onlyRoles(OWNER, {
     createLanguage: async (_, { input }) => {
       const { code, name, local_name } = input;
       const { rows } = await pool.query(
@@ -80,7 +81,7 @@ const resolvers = {
       );
       return rowCount > 0;
     },
-  },
+  }),
 };
 
 module.exports = { resolvers };

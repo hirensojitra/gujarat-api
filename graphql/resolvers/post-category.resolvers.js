@@ -1,5 +1,6 @@
 // ./graphql/resolvers/post-categories.resolvers.js
 const pool = require("../../database/index");
+const { onlyRoles, OWNER } = require("../controllers/only-roles");
 function buildUpdateQuery(table, id, data) {
   const entries = Object.entries(data).filter(
     ([_, v]) => v !== null && v !== undefined
@@ -97,14 +98,14 @@ const resolvers = {
     },
   },
 
-  Mutation: {
+  Mutation: onlyRoles(OWNER, {
     createPostCategory: async (_, { name, description }) => {
       const sql = `
         INSERT INTO poster_categories (name, description, active)
         VALUES ($1, $2, false)
         RETURNING id, name, description, active
       `;
-      const result = await pool.query(sql, [name, description, active ? 1 : 0]);
+      const result = await pool.query(sql, [name, description]);
       return result.rows[0];
     },
 
@@ -196,7 +197,7 @@ const resolvers = {
       );
       return results.map((r) => r.rows[0]);
     },
-  },
+  }),
 };
 
 module.exports = { resolvers };

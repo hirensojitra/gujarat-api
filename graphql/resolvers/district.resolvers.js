@@ -1,5 +1,6 @@
 // ./graphql/resolvers/district.resolvers.js
 const pool = require("../../database/index");
+const { onlyRoles, ADMINS } = require("../controllers/only-roles");
 
 // Utility for dynamic update
 function buildUpdateQuery(table, id, data) {
@@ -91,14 +92,14 @@ const resolvers = {
     },
   },
 
-  Mutation: {
+  Mutation: onlyRoles(ADMINS, {
     createDistrict: async (_, { name, gu_name }) => {
       const sql = `
         INSERT INTO districts (name, gu_name, is_deleted)
         VALUES ($1, $2, false)
         RETURNING id, name, gu_name, is_deleted
       `;
-      const result = await pool.query(sql, [name, gu_name, is_deleted ? 1 : 0]);
+      const result = await pool.query(sql, [name, gu_name]);
       return result.rows[0];
     },
 
@@ -172,7 +173,7 @@ const resolvers = {
       );
       return results.map((r) => r.rows[0]);
     },
-  },
+  }),
 };
 
 module.exports = { resolvers };

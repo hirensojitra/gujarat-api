@@ -1,4 +1,5 @@
 const pool = require("../../database/index");
+const { onlyRoles, OWNER } = require("../controllers/only-roles");
 
 const resolvers = {
   Query: {
@@ -224,7 +225,7 @@ const resolvers = {
     },
   },
 
-  Mutation: {
+  Mutation: onlyRoles(OWNER, {
     // 1) Create a single subcategory only if its category is active
     createPostSubcategory: async (_, { name, description, category_id }) => {
       const result = await pool.query(
@@ -447,7 +448,7 @@ const resolvers = {
       // only return true if *all* requested IDs were deleted
       return rowCount === ids.length;
     },
-  },
+  }),
 };
 
 module.exports = { resolvers };

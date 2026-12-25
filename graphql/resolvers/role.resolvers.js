@@ -1,5 +1,6 @@
 // role.resolvers.js
 const pool = require("../../database");
+const { onlyRoles, OWNER } = require("../controllers/only-roles");
 
 const ROLE_FIELDS = "id, code, name, description";
 
@@ -25,7 +26,8 @@ const resolvers = {
     },
   },
 
-  Mutation: {
+  // Changing a role changes what every account with it may do.
+  Mutation: onlyRoles(OWNER, {
     createRole: async (_, { input }) => {
       const { code, name, description } = input;
       const { rows } = await pool.query(
@@ -73,7 +75,7 @@ const resolvers = {
       );
       return rowCount > 0;
     },
-  },
+  }),
 };
 
 module.exports = { resolvers };

@@ -28,6 +28,11 @@ jobs:
           git ls-files '*.js' | while read -r f; do node --check "$f"; done
           echo "checked $(git ls-files '*.js' | wc -l) files"
 
+      - name: Test that every change needs the right sign-in
+        run: |
+          npm install --ignore-scripts --no-audit --no-fund
+          node --test test/open-changes.test.js
+
       - name: Lint deploy scripts
         run: shellcheck -S warning deploy/*.sh
 

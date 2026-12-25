@@ -1,4 +1,5 @@
 const pool = require("../../database/index");
+const { onlyRoles, ADMINS } = require("../controllers/only-roles");
 
 const resolvers = {
   Query: {
@@ -194,7 +195,7 @@ const resolvers = {
     },
   },
 
-  Mutation: {
+  Mutation: onlyRoles(ADMINS, {
     createVillage: async (_, { name, gu_name, taluka_id }) => {
       const is_deleted = false;
       const result = await pool.query(
@@ -320,7 +321,7 @@ const resolvers = {
       );
       return results.every((r) => r.rowCount > 0);
     },
-  },
+  }),
 };
 
 module.exports = { resolvers };

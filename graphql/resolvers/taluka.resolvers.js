@@ -1,4 +1,5 @@
 const pool = require("../../database/index");
+const { onlyRoles, ADMINS } = require("../controllers/only-roles");
 
 const resolvers = {
   Query: {
@@ -223,7 +224,7 @@ const resolvers = {
       return result.rows[0] || null;
     },
   },
-  Mutation: {
+  Mutation: onlyRoles(ADMINS, {
     createTaluka: async (_, { name, gu_name, district_id }) => {
       const sql = `
         INSERT INTO talukas (name, gu_name, district_id, is_deleted)
@@ -374,7 +375,7 @@ const resolvers = {
       const results = await Promise.all(deleteQueries);
       return results.every((result) => result.rowCount > 0);
     },
-  },
+  }),
 };
 
 module.exports = { resolvers };
