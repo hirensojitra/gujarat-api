@@ -147,8 +147,8 @@ const resolvers = {
         const state = await stateById(rowId(id));
         if (state.code === HOME_STATE) throw new Error("Gujarat is the main state and cannot be deleted.");
         const { rowCount } = await pool.query("DELETE FROM states WHERE id = $1", [state.id]).catch((err) => {
-          // Deleted districts still belong to the state, so they count too.
-          if (err.code === "23503") throw new Error("This state has districts or cities. Turn it off instead.");
+          // Deleted ones still belong to the state, so they count too.
+          if (err.code === "23503") throw new Error("This state has districts, cities or posters. Turn it off instead.");
           throw err;
         });
         return rowCount > 0;

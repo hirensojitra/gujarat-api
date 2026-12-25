@@ -34,14 +34,15 @@ const SETUP_SQL = `
   UPDATE cities    SET state_id = (SELECT id FROM states WHERE code = '${HOME_STATE}') WHERE state_id IS NULL;
 `;
 
-async function setUp() {
+/** Runs a setup once at a time, all of it or nothing. */
+async function inTransaction(name, sql) {
   const db = await pool.connect();
   try {
     await db.query("BEGIN");
     // Give up rather than hold up the poster forms, which read these tables.
     await db.query("SET LOCAL lock_timeout = '5s'");
-    await db.query("SELECT pg_advisory_xact_lock(hashtext('states-setup'))");
-    await db.query(SETUP_SQL);
+    await db.query("SELECT pg_advisory_xact_lock(hashtext($1))", [name]);
+    await db.query(sql);
     await db.query("COMMIT");
   } catch (err) {
     await db.query("ROLLBACK").catch(() => {});
@@ -56,7 +57,7 @@ let ready = null;
 function ensureStates() {
   ready =
     ready ||
-    setUp().catch((err) => {
+    inTransaction("states-setup", SETUP_SQL).catch((err) => {
       ready = null; // try again on a later request
       console.error("States are not available:", err.message);
       throw new Error("States are not available right now. Try again shortly.");
@@ -78,6 +79,44 @@ async function stateIdOrHome(stateId) {
   } catch {
     return null;
   }
+}
+
+// A poster belongs to one state, or to all of them (NULL). Those made before
+// there were states are Gujarat's; that is written only once, with the column,
+// because NULL means "all states" afterwards.
+const POSTERS_SQL = `
+  DO $$ BEGIN
+    IF NOT EXISTS (SELECT 1 FROM information_schema.columns
+                    WHERE table_schema = current_schema() AND table_name = 'post_details' AND column_name = 'state_id') THEN
+      ALTER TABLE post_details ADD COLUMN state_id INTEGER REFERENCES states(id);
+      UPDATE post_details SET state_id = (SELECT id FROM states WHERE code = '${HOME_STATE}');
+    END IF;
+  END $$;
+`;
+
+let postersReady = null;
+/** Makes sure posters can have a state. Apart from ensureStates, so a problem here leaves the rest working. */
+function ensurePosterStates() {
+  postersReady =
+    postersReady ||
+    ensureStates()
+      .then(() => inTransaction("poster-states-setup", POSTERS_SQL))
+      .catch((err) => {
+        postersReady = null;
+        console.error("Posters have no states:", err.message);
+        throw new Error("States are not available right now. Try again shortly.");
+      });
+  return postersReady;
+}
+
+/** The id of the state with this code, or of Gujarat if there is none (or, for visitors, if it is off). */
+async function stateIdFor(code, { onlyActive = false } = {}) {
+  const { rows } = await pool.query(
+    `SELECT id FROM states WHERE (code = $1 AND (is_active OR NOT $2)) OR code = '${HOME_STATE}'
+      ORDER BY (code = $1) DESC LIMIT 1`,
+    [String(code || "").toUpperCase(), onlyActive]
+  );
+  return rows.length ? rows[0].id : null;
 }
 
 /** en first, hi last, the state's own languages between them. */
@@ -109,4 +148,4 @@ function cleanNames(names, languages) {
   return clean;
 }
 
-module.exports = { HOME_STATE, ensureStates, stateIdOrHome, withCommonLanguages, cleanName, cleanNames };
+module.exports = { HOME_STATE, ensureStates, ensurePosterStates, stateIdFor, stateIdOrHome, withCommonLanguages, cleanName, cleanNames };

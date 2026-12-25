@@ -203,7 +203,9 @@ const postController = {
       if (rows.length === 0) {
         return res.status(404).json({ error: "Data not found" });
       }
-      res.json(rows[0]);
+      // Its place lists are that state's. No code: it is for all states.
+      const state = rows[0].state_id && (await pool.query("SELECT code FROM states WHERE id = $1", [rows[0].state_id])).rows[0];
+      res.json({ ...rows[0], state_code: state ? state.code : null });
     } catch (error) {
       console.error("Error retrieving data:", error);
       res.status(500).json({ error: "Internal Server Error" });

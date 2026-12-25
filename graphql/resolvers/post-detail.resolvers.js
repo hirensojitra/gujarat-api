@@ -6,6 +6,7 @@ const path = require("path");
 const crypto = require("crypto");
 const pool = require("../../database");
 const { soundsLike } = require("../controllers/loose-search");
+const { HOME_STATE, ensurePosterStates, stateIdFor } = require("../controllers/states");
 const { verifyRequest, verifyRequestVerified } = require("../controllers/session-token");
 
 const JWT_SECRET = process.env.JWT_SECRET;
@@ -101,7 +102,7 @@ async function isAdmin(req) {
 }
 
 /** Build dynamic WHERE clauses for list queries */
-function buildFilters({ search, published, info_show, subcategoryId, categoryId, deleted = false, alsoIds = [] }) {
+function buildFilters({ search, published, info_show, subcategoryId, categoryId, deleted = false, alsoIds = [], forState = null, stateId }) {
   // Search the title or the post code; % and _ typed by the user are matched literally.
   const term = String(search || "").trim().toLowerCase().replace(/[\\%_]/g, (c) => "\\" + c);
   const clauses = [deleted ? "deleted = true" : "deleted = false", "(LOWER(title) LIKE $1 OR LOWER(id) LIKE $1 OR id = ANY($2))"];
@@ -130,7 +131,38 @@ function buildFilters({ search, published, info_show, subcategoryId, categoryId,
     );
     params.push(parseInt(categoryId, 10));
   }
+  if (forState) {
+    clauses.push(`(state_id IS NULL OR state_id = $${idx++})`);
+    params.push(forState);
+  }
+  if (stateId === "all") {
+    clauses.push("state_id IS NULL");
+  } else if (stateId) {
+    clauses.push(`state_id = $${idx++}`);
+    params.push(parseInt(stateId, 10));
+  }
   return { where: clauses.join(" AND "), params, nextIndex: idx };
+}
+
+/** The id of a visitor's state. null (no filter) if none was named or posters have no states yet. */
+async function visitorState(code) {
+  if (!code) return null;
+  try {
+    await ensurePosterStates();
+    return await stateIdFor(code, { onlyActive: true });
+  } catch {
+    return null;
+  }
+}
+
+/** The state chosen for a poster: an id, or null for all states. */
+async function posterState(value) {
+  await ensurePosterStates();
+  if (value === null || value === "") return null;
+  if (!/^\d{1,9}$/.test(value)) throw new Error("State not found.");
+  const { rows } = await pool.query("SELECT id FROM states WHERE id = $1", [Number(value)]);
+  if (!rows.length) throw new Error("State not found.");
+  return rows[0].id;
 }
 
 /** Listed posts whose title, text or category sounds like the search. */
@@ -149,7 +181,7 @@ async function idsLike(search) {
  * Columns to read for a post list. A post's design (data) is large, so it is
  * read only when the request asks for it (or the request is too complex to tell).
  */
-function listColumns(info) {
+function listColumns(info, hasStates) {
   try {
     const posts = info.fieldNodes[0].selectionSet.selections.find(
       (s) => s.kind === "Field" && s.name.value === "posts"
@@ -159,11 +191,14 @@ function listColumns(info) {
     if (sel.some((s) => s.kind !== "Field")) return "*";
     const names = new Set(sel.map((s) => s.name.value));
     if (names.has("data") || names.has("apiData")) return "*";
-    return "id, deleted, h, w, title, backgroundurl, info, download_counter, info_show, created_at, updated_at, deleted_at, created_by, published, track, subcategory_id, priority_start_date, priority_end_date, priority_weight";
+    return (hasStates && names.has("state_id") ? "state_id, " : "") + "id, deleted, h, w, title, backgroundurl, info, download_counter, info_show, created_at, updated_at, deleted_at, created_by, published, track, subcategory_id, priority_start_date, priority_end_date, priority_weight";
   } catch {
     return "*";
   }
 }
+
+/** Whether posters have states. If the database could not be set up, lists still work, without them. */
+const posterStatesReady = () => ensurePosterStates().then(() => true, () => false);
 
 const resolvers = {
   JSON: JSONScalar,
@@ -217,6 +252,8 @@ const resolvers = {
         subcategory_id,
         category_id,
         loose = false,
+        state,
+        state_id,
       },
       { req },
       info
@@ -232,6 +269,7 @@ const resolvers = {
         ? sortBy
         : "created_at";
 
+      const hasStates = await posterStatesReady();
       const { where, params, nextIndex } = buildFilters({
         search,
         published,
@@ -239,9 +277,11 @@ const resolvers = {
         subcategoryId: subcategory_id,
         categoryId: category_id,
         alsoIds: loose && search.trim() ? await idsLike(search.slice(0, 100)) : [],
+        forState: await visitorState(state),
+        stateId: hasStates ? state_id : undefined,
       });
       const listSql = `
-        SELECT ${listColumns(info)} FROM post_details
+        SELECT ${listColumns(info, hasStates)} FROM post_details
         WHERE ${where}
         ORDER BY ${sortColumn} ${validOrder}, id
         LIMIT $${nextIndex} OFFSET $${nextIndex + 1};
@@ -268,15 +308,18 @@ const resolvers = {
     },
 
     /** Categories that hold posters visitors can see, for the filter buttons. */
-    async getPosterCategories() {
+    async getPosterCategories(_, { state }) {
+      const forState = await visitorState(state);
       const { rows } = await pool.query(
         `SELECT c.id, c.name, COUNT(*)::int AS count
            FROM post_details p
            JOIN poster_subcategories sc ON sc.id = p.subcategory_id
            JOIN poster_categories c ON c.id = sc.category_id
           WHERE p.deleted = false AND p.published = true AND p.info_show = true
+            ${forState ? "AND (p.state_id IS NULL OR p.state_id = $1)" : ""}
           GROUP BY c.id, c.name
-          ORDER BY count DESC, c.id`
+          ORDER BY count DESC, c.id`,
+        forState ? [forState] : []
       );
       return rows;
     },
@@ -317,7 +360,7 @@ const resolvers = {
 
       const { where, params, nextIndex } = buildFilters({ search, deleted: true });
       const listSql = `
-        SELECT ${listColumns(info)} FROM post_details
+        SELECT ${listColumns(info, await posterStatesReady())} FROM post_details
         WHERE ${where}
         ORDER BY ${sortColumn} ${validOrder} NULLS LAST, id
         LIMIT $${nextIndex} OFFSET $${nextIndex + 1};
@@ -397,6 +440,12 @@ const resolvers = {
 
       const now = new Date().toISOString();
       const normalizedSubcategoryId = subcategory_id || null;
+      // undefined: not sent. A new poster is then Gujarat's; another keeps its state.
+      let stateId = input.state_id === undefined ? undefined : await posterState(input.state_id);
+      if (!id && stateId === undefined) {
+        await ensurePosterStates();
+        stateId = await stateIdFor(HOME_STATE);
+      }
 
       // --- Normalize JSON fields before query ---
       let normalizedData = data;
@@ -423,11 +472,11 @@ const resolvers = {
       INSERT INTO post_details
         (id, deleted, h, w, title, info, info_show,
          backgroundurl, data, download_counter,
-         created_at, updated_at, published, track, subcategory_id)
+         created_at, updated_at, published, track, subcategory_id, state_id)
       VALUES
         ($1, $2, $3, $4, $5, $6, $7,
          $8, $9, $10,
-         $11, $12, $13, $14, $15)
+         $11, $12, $13, $14, $15, $16)
       RETURNING *;
     `;
         const { rows } = await pool.query(sql, [
@@ -446,6 +495,7 @@ const resolvers = {
           published,
           track,
           normalizedSubcategoryId,
+          stateId,
         ]);
         return rows[0];
       } else {
@@ -477,6 +527,12 @@ const resolvers = {
             vals.push(v);
           }
           sets.push(`${k} = $${idx++}`);
+        }
+
+        // Can be null (all states), which the fields above can't be.
+        if (stateId !== undefined) {
+          vals.push(stateId);
+          sets.push(`state_id = $${idx++}`);
         }
 
         if (!sets.length) {

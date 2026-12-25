@@ -28,7 +28,7 @@ const villageController = {
     try {
       const { id } = req.params;
       const getVillagesByTaluka = `
-            SELECT v.id, v.name, v.gu_name, t.name as taluka_name, t.id as taluka_id, t.gu_name as taluka_gu_name, d.name as district_name, d.id as district_id, d.gu_name as district_gu_name
+            SELECT v.id, v.name, v.gu_name, to_jsonb(v)->'names' AS names, t.name as taluka_name, t.id as taluka_id, t.gu_name as taluka_gu_name, d.name as district_name, d.id as district_id, d.gu_name as district_gu_name
             FROM villages v
             JOIN talukas t ON v.taluka_id = t.id
             JOIN districts d ON t.district_id = d.id

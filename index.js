@@ -325,7 +325,7 @@ startGraphQL()
     app.listen(PORT, () => {
       console.log(`🚀 Server ready at http://localhost:${PORT}`);
       console.log(`🔮 GraphQL endpoint at http://localhost:${PORT}/graphql`);
-      require("./graphql/controllers/states").ensureStates().catch(() => {}); // says so itself, tries again later
+      require("./graphql/controllers/states").ensurePosterStates().catch(() => {}); // says so itself, tries again later
       require("./database/poster-categories").assignPosterCategories().catch((err) => console.error("Poster categories:", err.message));
     });
   })

@@ -206,6 +206,8 @@ const typeDefs = gql`
     updated_at: String
     deleted_at: String
     subcategory_id: ID
+    "The state it is for; none: all states"
+    state_id: ID
     category: PostCategory
     subcategory: PostSubcategory
   }
@@ -370,6 +372,7 @@ const typeDefs = gql`
     published: Boolean!
     track: Boolean!
     subcategory_id: ID!
+    state_id: ID
   }
   input PostUpdateInput {
     id: String!
@@ -386,6 +389,8 @@ const typeDefs = gql`
     track: Boolean
     category_id: ID
     subcategory_id: ID
+    "null: all states. Left out: unchanged, or Gujarat for a new poster"
+    state_id: ID
     apiData: JSON
   }
 
@@ -402,8 +407,12 @@ const typeDefs = gql`
       category_id: ID
       "Also find words that sound alike, e.g. abhinandan for અભિનંદન"
       loose: Boolean
+      "What a visitor of this state (its code) sees: its posters and those for all states"
+      state: String
+      "Only the posters of this state, or 'all' for those made for all states"
+      state_id: ID
     ): PostListResponse!
-    getPosterCategories: [PosterCategory!]!
+    getPosterCategories(state: String): [PosterCategory!]!
     getPostById(id: String!): PostDetails
 
     getAllSoftDeletedPosts(

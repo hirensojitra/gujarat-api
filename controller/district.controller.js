@@ -1,9 +1,19 @@
 const pool = require("../database/index");
+const { HOME_STATE, stateIdFor } = require("../graphql/controllers/states");
 const districtController = {
   getAll: async (req, res) => {
     try {
-      const query = "SELECT * FROM district WHERE is_deleted = 0 ORDER BY name ASC";
-      const { rows } = await pool.query(query);
+      // Poster forms read this. Without ?state=XX: Gujarat's districts. (to_jsonb:
+      // state and names are read only if those columns are there already.)
+      const state = await stateIdFor(req.query.state || HOME_STATE).catch(() => null);
+      const { rows } = await pool.query(
+        `SELECT d.id, d.name, d.gu_name, 0 AS is_deleted, to_jsonb(d)->'names' AS names
+           FROM districts d
+          WHERE NOT COALESCE(d.is_deleted, FALSE)
+            AND ($1::int IS NULL OR (to_jsonb(d)->>'state_id')::int = $1)
+          ORDER BY d.name ASC`,
+        [state]
+      );
       res.json(rows);
     } catch (error) {
       console.error("Error retrieving districts:", error);
